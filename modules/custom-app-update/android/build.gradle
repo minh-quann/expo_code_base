@@ -1,0 +1,22 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.minhquan.expobase.customappupdate'
+version = '1.0.0'
+
+android {
+  namespace "com.minhquan.expobase.customappupdate"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+}
+
+dependencies {
+  implementation("com.google.android.play:app-update-ktx:2.1.0")
+}

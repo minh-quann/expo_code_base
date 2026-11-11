@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomImageCropperModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customimagecropper.CustomImageCropperModule"]
+    }
+}

@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomDavConverterModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customdavconverter.CustomDavConverterModule"]
+    }
+}

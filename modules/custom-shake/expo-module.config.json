@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomShakeModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customshake.CustomShakeModule"]
+    }
+}

@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["ScaleBleModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.scaleble.ScaleBleModule"]
+    }
+}

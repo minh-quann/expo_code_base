@@ -1,0 +1,57 @@
+# OS generated
+.DS_Store
+Thumbs.db
+
+# Xcode / iOS (generated at repo root by expo prebuild; keep modules/*/ios tracked)
+build/
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+xcuserdata
+*.xccheckout
+*.moved-aside
+DerivedData
+*.hmap
+*.ipa
+*.xcuserstate
+**/.xcode.env.local
+/ios/
+**/Pods/
+/vendor/bundle/
+
+# Android / Gradle (generated at repo root by expo prebuild; keep modules/*/android tracked)
+/android/
+.idea
+.gradle
+local.properties
+*.iml
+*.hprof
+.cxx/
+*.keystore
+!debug.keystore
+.kotlin/
+
+# Node / Expo
+node_modules/
+.expo/
+dist/
+npm-debug.log*
+yarn-error.log*
+.metro-health-check*
+coverage/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Editor / Agent tooling
+.vscode
+.cursor
+.claude
+.agent

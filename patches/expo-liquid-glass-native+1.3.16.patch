@@ -1,0 +1,4139 @@
+diff --git a/node_modules/expo-liquid-glass-native/android/build.gradle b/node_modules/expo-liquid-glass-native/android/build.gradle
+index e6cc7c6..19fe019 100644
+--- a/node_modules/expo-liquid-glass-native/android/build.gradle
++++ b/node_modules/expo-liquid-glass-native/android/build.gradle
+@@ -66,6 +66,6 @@ dependencies {
+   implementation("androidx.savedstate:savedstate-ktx:1.2.1")
+   // LiquidGlass backdrop library
+   implementation("io.github.kyant0:backdrop:1.0.0")
+-  // Capsule library for LiquidButton shape
++  // Capsule library for LiquidButton and LiquidToggle shape
+   implementation("io.github.kyant0:capsule:2.1.1")
+ }
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/BottomTabsContentView.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/BottomTabsContentView.kt
+index e73ab62..6b262fd 100644
+--- a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/BottomTabsContentView.kt
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/BottomTabsContentView.kt
+@@ -1,6 +1,23 @@
+ package expo.modules.liquidglassnative
+ 
+ import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Rect
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import android.util.Log
++import android.view.MotionEvent
++import android.view.PixelCopy
++import android.view.View
++import android.view.ViewGroup
++import android.view.SurfaceView
++import android.view.ViewTreeObserver
++import android.graphics.RenderNode
++import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
++import androidx.compose.ui.graphics.nativeCanvas
+ import android.graphics.BitmapFactory
+ import android.net.Uri
+ import androidx.compose.foundation.Image
+@@ -18,12 +35,17 @@ import androidx.compose.ui.graphics.asImageBitmap
+ import androidx.compose.ui.graphics.painter.BitmapPainter
+ import androidx.compose.ui.layout.ContentScale
+ import androidx.compose.foundation.layout.size
++import androidx.compose.ui.graphics.ImageBitmap
+ import androidx.compose.ui.platform.ComposeView
+ import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.platform.ViewCompositionStrategy
+ import androidx.compose.ui.res.painterResource
+ import androidx.compose.ui.text.TextStyle
++import androidx.compose.ui.unit.IntOffset
++import androidx.compose.ui.unit.IntSize
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.unit.sp
++import com.facebook.react.bridge.ReactContext
+ import com.kyant.backdrop.backdrops.layerBackdrop
+ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+ import expo.modules.kotlin.AppContext
+@@ -34,44 +56,184 @@ import expo.modules.liquidglassnative.components.LiquidBottomTabs
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.withContext
+ import java.net.URL
++import kotlin.math.roundToInt
+ 
+-class BottomTabsContentView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
++private const val CAPTURE_SCALE = 0.25f
++private const val IDLE_TIMEOUT_MS = 350L // Auto-sleep after 350ms without scroll or touch events
++
++// Global in-memory cache for decoded icon bitmaps to prevent blink/delay on remount
++private val iconBitmapCache = java.util.concurrent.ConcurrentHashMap<String, ImageBitmap>()
++
++// Fast zero-allocation class lookup cache for SVG vector views
++private val svgClassCache = java.util.concurrent.ConcurrentHashMap<Class<*>, Boolean>()
++
++private fun isSvgView(view: View): Boolean {
++    return svgClassCache.computeIfAbsent(view.javaClass) { clazz ->
++        clazz.name.contains("Svg", ignoreCase = true)
++    }
++}
++
++class BottomTabsContentView(context: Context, appContext: AppContext) : ExpoView(context, appContext), com.facebook.react.bridge.LifecycleEventListener {
+     private val onTabSelected by EventDispatcher<Map<String, Any>>()
++    private val logTag = "BottomTabsContentView"
+ 
+     private data class TabsProps(
+         val selectedTabIndex: Int = 0,
+         val tabsCount: Int = 3,
+         val tabLabels: List<String>? = null,
+         val tabIcons: List<String>? = null,
+-        val iconTintEnabled: Boolean = true
++        val activeTabIcons: List<String>? = null,
++        val activeTabColor: String? = null,
++        val iconTintEnabled: Boolean = true,
++        val isDark: Boolean? = null,
++        val liquidGlassEnabled: Boolean = true
+     )
+ 
+     private var props by mutableStateOf(TabsProps())
+ 
++    // On Android < 12 (API < 31), RenderEffect blur is not supported. Auto-fallback to solid white bar.
++    private val isLiquidGlassSupported: Boolean
++        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
++
++    private val isLiquidGlassActive: Boolean
++        get() = props.liquidGlassEnabled && isLiquidGlassSupported
++
++    // Pure GPU RenderNode for backdrop display list recording (API 29+)
++    private val backdropRenderNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++        RenderNode("LiquidTabsBackdrop")
++    } else null
++
++    // Frame draw invalidator — observed inside DrawScope to trigger ONLY Draw phase (skips recomposition)
++    private var backdropDrawInvalidator by mutableIntStateOf(0)
++    private var isFrameCaptureScheduled = false
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val scratchViewLocation = IntArray(2)
++    private val scratchRootLocation = IntArray(2)
++    // Async PixelCopy cache for SurfaceView content (camera, video) that software canvas can't capture
++    private val surfaceViewCaptures = java.util.concurrent.ConcurrentHashMap<Int, Bitmap>()
++    private val inFlightSurfaceViewIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
++
++    // Idle sleep state: sleeps when static (CPU = 0%), wakes on scroll/touch at display refresh rate
++    private var lastWakeupTime = 0L
++    private var isCapturing = false
++    private var isListenersAttached = false
++
++    private val scrollChangedListener = ViewTreeObserver.OnScrollChangedListener {
++        wakeUpCapture()
++    }
++
++    private val globalLayoutListener = ViewTreeObserver.OnGlobalLayoutListener {
++        if (isLiquidGlassActive) {
++            wakeUpCapture()
++        }
++    }
++
++    private fun attachListenersIfNeeded() {
++        if (!isLiquidGlassActive || isListenersAttached) return
++        viewTreeObserver?.let { vto ->
++            if (vto.isAlive) {
++                vto.addOnScrollChangedListener(scrollChangedListener)
++                vto.addOnGlobalLayoutListener(globalLayoutListener)
++                isListenersAttached = true
++            }
++        }
++    }
++
++    private fun detachListenersIfNeeded() {
++        if (!isListenersAttached) return
++        viewTreeObserver?.let { vto ->
++            if (vto.isAlive) {
++                vto.removeOnScrollChangedListener(scrollChangedListener)
++                vto.removeOnGlobalLayoutListener(globalLayoutListener)
++            }
++        }
++        isListenersAttached = false
++    }
++
++    private val realtimeCaptureRunnable = object : Runnable {
++        override fun run() {
++            isFrameCaptureScheduled = false
++            if (!isAttachedToWindow || !isLiquidGlassActive) {
++                isCapturing = false
++                return
++            }
++
++            val now = SystemClock.uptimeMillis()
++            if (now - lastWakeupTime > IDLE_TIMEOUT_MS) {
++                // Screen is idle: take one final pristine capture, then sleep completely (0% CPU)
++                requestBackdropCapture()
++                isCapturing = false
++                return
++            }
++
++            // Adaptive to display refresh rate (VSync via postOnAnimation): buttery-smooth at 60/90/120/240Hz
++            requestBackdropCapture()
++            scheduleCapture()
++        }
++    }
++
++    fun wakeUpCapture() {
++        if (!isLiquidGlassActive) return
++        lastWakeupTime = SystemClock.uptimeMillis()
++        if (!isCapturing && isAttachedToWindow) {
++            isCapturing = true
++            scheduleCapture()
++        }
++    }
++
+     private val composeView = ComposeView(context).apply {
+         layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
++        isClickable = false
++        isFocusable = false
++        setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+         setContent {
+-            val isLightTheme = !isSystemInDarkTheme()
++            val systemIsDark = isSystemInDarkTheme()
++            val isDark = props.isDark ?: systemIsDark
++            val isLightTheme = !isDark
+             val contentColor = if (isLightTheme) Color.Black else Color.White
+ 
+-            val backdrop = rememberLayerBackdrop()
++            // Backdrop that renders the GPU RenderNode display list with AGSL blur/lens effects
++            val backdrop = rememberLayerBackdrop(
++                onDraw = {
++                    if (isLiquidGlassActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                        // Observe state inside Draw phase so Compose only invalidates draw, not composition
++                        @Suppress("UNUSED_VARIABLE")
++                        val redrawTrigger = backdropDrawInvalidator
++                        val node = backdropRenderNode
++                        if (node != null && node.hasDisplayList()) {
++                            drawIntoCanvas { canvas ->
++                                if (canvas.nativeCanvas.isHardwareAccelerated) {
++                                    canvas.nativeCanvas.drawRenderNode(node)
++                                }
++                            }
++                        } else {
++                            drawContent()
++                        }
++                    } else {
++                        drawContent()
++                    }
++                }
++            )
+ 
+             Box(
+                 modifier = Modifier.fillMaxSize(),
+                 contentAlignment = Alignment.Center
+             ) {
+-                // Background with backdrop - use color background
+-                // to avoid ColorDrawable casting issues and resource dependency
+-                Box(
+-                    modifier = Modifier
+-                        .layerBackdrop(backdrop)
+-                        .fillMaxSize()
+-                )
++                // Required: layerBackdrop modifier connects the backdrop to Compose pipeline
++                // so blur/vibrancy/lens effects in LiquidBottomTabs can process the captured bitmap
++                if (isLiquidGlassActive) {
++                    Box(
++                        Modifier
++                            .align(Alignment.BottomCenter)
++                            .fillMaxWidth()
++                            .height(88.dp)
++                            .layerBackdrop(backdrop)
++                    )
++                }
+ 
+                 Box(
+                     modifier = Modifier.fillMaxSize()
+                 ) {
+-                    // 하단에 탭 배치
+                     var selectedTabIndex by remember(props.selectedTabIndex) {
+                         mutableIntStateOf(props.selectedTabIndex)
+                     }
+@@ -88,155 +250,322 @@ class BottomTabsContentView(context: Context, appContext: AppContext) : ExpoView
+                         },
+                         backdrop = backdrop,
+                         tabsCount = props.tabsCount,
++                        isDark = isDark,
++                        liquidGlassEnabled = isLiquidGlassActive,
++                        activeTabColor = props.activeTabColor,
++                        blurRadiusDp = 1.5f,
+                         modifier = Modifier
+                             .align(Alignment.BottomCenter)
+                             .fillMaxWidth()
+-                            .padding(horizontal = 36f.dp, vertical = 32f.dp)
++                            .padding(horizontal = 16f.dp)
++                            .padding(bottom = 24f.dp, top = 8f.dp),
++                        activeContent = if (props.activeTabIcons != null) {
++                            {
++                                repeat(props.tabsCount) { index ->
++                                    val label = props.tabLabels?.getOrNull(index) ?: "Tab ${index + 1}"
++                                    val iconName = props.activeTabIcons?.getOrNull(index) ?: props.tabIcons?.getOrNull(index)
++                                    LiquidTabItem(
++                                        label = label,
++                                        iconName = iconName,
++                                        iconTintEnabled = false, // Active icons are pre-colored filled PNGs — don't tint
++                                        contentColor = contentColor,
++                                        onClick = {
++                                            selectedTabIndex = index
++                                            onTabSelected(mapOf("index" to index))
++                                        }
++                                    )
++                                }
++                            }
++                        } else null
+                     ) {
+                         repeat(props.tabsCount) { index ->
+                             val label = props.tabLabels?.getOrNull(index) ?: "Tab ${index + 1}"
+                             val iconName = props.tabIcons?.getOrNull(index)
++                            LiquidTabItem(
++                                label = label,
++                                iconName = iconName,
++                                iconTintEnabled = props.iconTintEnabled,
++                                contentColor = contentColor,
++                                onClick = {
++                                    selectedTabIndex = index
++                                    onTabSelected(mapOf("index" to index))
++                                }
++                            )
++                        }
++                    }
++                }
++            }
++        }
++    }
+ 
+-                            LiquidBottomTab({
+-                                selectedTabIndex = index
+-                                onTabSelected(mapOf("index" to index))
+-                            }) {
+-                                val context = LocalContext.current
+-                                if (iconName != null) {
+-                                    // URI로 시작하면 파일/네트워크 이미지로 처리
+-                                    if (iconName.startsWith("file://") || iconName.startsWith("http://") || iconName.startsWith("https://") || iconName.startsWith("content://") || iconName.startsWith("asset://")) {
+-                                        var iconPainter: androidx.compose.ui.graphics.painter.Painter? by remember { mutableStateOf(null) }
+-
+-                                        LaunchedEffect(iconName) {
+-                                            android.util.Log.d("BottomTabs", "Loading icon from URI: $iconName")
+-                                            withContext(Dispatchers.IO) {
+-                                                try {
+-                                                    val bitmap = when {
+-                                                        iconName.startsWith("asset://") -> {
+-                                                            // React Native asset 경로 처리
+-                                                            val assetPath = iconName.replace("asset://", "").replace("assets/", "")
+-                                                            if (assetPath.isNotEmpty()) {
+-                                                                context.assets.open(assetPath).use { stream ->
+-                                                                    BitmapFactory.decodeStream(stream)
+-                                                                }
+-                                                            } else {
+-                                                                null
+-                                                            }
+-                                                        }
+-                                                        iconName.startsWith("file://") -> {
+-                                                            // file:// URI 처리
+-                                                            val uri = Uri.parse(iconName)
+-                                                            val path = uri.path
+-                                                            if (path != null) {
+-                                                                val file = java.io.File(path)
+-                                                                if (file.exists()) {
+-                                                                    BitmapFactory.decodeFile(file.absolutePath)
+-                                                                } else {
+-                                                                    context.contentResolver.openInputStream(uri)?.use { stream ->
+-                                                                        BitmapFactory.decodeStream(stream)
+-                                                                    }
+-                                                                }
+-                                                            } else {
+-                                                                context.contentResolver.openInputStream(uri)?.use { stream ->
+-                                                                    BitmapFactory.decodeStream(stream)
+-                                                                }
+-                                                            }
+-                                                        }
+-                                                        iconName.startsWith("http://") || iconName.startsWith("https://") -> {
+-                                                            // HTTP/HTTPS URI - 네트워크 요청
+-                                                            try {
+-                                                                val url = URL(iconName)
+-                                                                url.openConnection().getInputStream().use { stream ->
+-                                                                    BitmapFactory.decodeStream(stream)
+-                                                                }
+-                                                            } catch (e: Exception) {
+-                                                                android.util.Log.e("BottomTabs", "Failed to load HTTP icon: $iconName", e)
+-                                                                null
+-                                                            }
+-                                                        }
+-                                                        else -> {
+-                                                            // content:// URI
+-                                                            val uri = Uri.parse(iconName)
+-                                                            context.contentResolver.openInputStream(uri)?.use { stream ->
+-                                                                BitmapFactory.decodeStream(stream)
+-                                                            }
+-                                                        }
+-                                                    }
+-
+-                                                    if (bitmap != null) {
+-                                                        iconPainter = BitmapPainter(bitmap.asImageBitmap())
+-                                                        android.util.Log.d("BottomTabs", "Icon loaded successfully: $iconName")
+-                                                    } else {
+-                                                        android.util.Log.w("BottomTabs", "Failed to decode bitmap from: $iconName")
+-                                                    }
+-                                                } catch (e: Exception) {
+-                                                    android.util.Log.e("BottomTabs", "Failed to load icon: $iconName", e)
+-                                                }
+-                                            }
+-                                        }
++    @Composable
++    private fun RowScope.LiquidTabItem(
++        label: String,
++        iconName: String?,
++        iconTintEnabled: Boolean,
++        contentColor: Color,
++        onClick: () -> Unit
++    ) {
++        LiquidBottomTab(onClick) {
++            val context = LocalContext.current
++            if (iconName != null) {
++                if (iconName.startsWith("file://") || iconName.startsWith("http://") || iconName.startsWith("https://") || iconName.startsWith("content://") || iconName.startsWith("asset://")) {
++                    val cachedBitmap = iconBitmapCache[iconName]
++                    var iconPainter: androidx.compose.ui.graphics.painter.Painter? by remember(iconName) {
++                        mutableStateOf(cachedBitmap?.let { BitmapPainter(it) })
++                    }
+ 
+-                                        if (iconPainter != null) {
+-                                            if (props.iconTintEnabled) {
+-                                                val iconColorFilter = ColorFilter.tint(contentColor)
+-                                                Box(
+-                                                    Modifier
+-                                                        .size(28f.dp)
+-                                                        .paint(iconPainter!!, colorFilter = iconColorFilter)
+-                                                )
++                    LaunchedEffect(iconName) {
++                        if (cachedBitmap != null) {
++                            return@LaunchedEffect
++                        }
++                        withContext(Dispatchers.IO) {
++                            try {
++                                val bitmap = when {
++                                    iconName.startsWith("asset://") -> {
++                                        val assetPath = iconName.replace("asset://", "").replace("assets/", "")
++                                        if (assetPath.isNotEmpty()) {
++                                            context.assets.open(assetPath).use { stream ->
++                                                BitmapFactory.decodeStream(stream)
++                                            }
++                                        } else null
++                                    }
++                                    iconName.startsWith("file://") -> {
++                                        val uri = Uri.parse(iconName)
++                                        val path = uri.path
++                                        if (path != null) {
++                                            val file = java.io.File(path)
++                                            if (file.exists()) {
++                                                BitmapFactory.decodeFile(file.absolutePath)
+                                             } else {
+-                                                Box(
+-                                                    Modifier
+-                                                        .size(28f.dp)
+-                                                        .paint(iconPainter!!)
+-                                                )
++                                                context.contentResolver.openInputStream(uri)?.use { stream ->
++                                                    BitmapFactory.decodeStream(stream)
++                                                }
+                                             }
+                                         } else {
+-                                            Box(Modifier.size(28f.dp))
++                                            context.contentResolver.openInputStream(uri)?.use { stream ->
++                                                BitmapFactory.decodeStream(stream)
++                                            }
+                                         }
+-                                    } else {
+-                                        // Drawable 리소스 이름으로 시도
+-                                        val iconResId = context.resources.getIdentifier(
+-                                            iconName,
+-                                            "drawable",
+-                                            context.packageName
+-                                        )
+-                                        if (iconResId != 0) {
+-                                            val icon = painterResource(iconResId)
+-                                            if (props.iconTintEnabled) {
+-                                                val iconColorFilter = ColorFilter.tint(contentColor)
+-                                                Box(
+-                                                    Modifier
+-                                                        .size(28f.dp)
+-                                                        .paint(icon, colorFilter = iconColorFilter)
+-                                                )
+-                                            } else {
+-                                                Box(
+-                                                    Modifier
+-                                                        .size(28f.dp)
+-                                                        .paint(icon)
+-                                                )
++                                    }
++                                    iconName.startsWith("http://") || iconName.startsWith("https://") -> {
++                                        try {
++                                            val url = URL(iconName)
++                                            url.openConnection().getInputStream().use { stream ->
++                                                BitmapFactory.decodeStream(stream)
+                                             }
+-                                        } else {
+-                                            Box(Modifier.size(28f.dp))
++                                        } catch (e: Exception) {
++                                            null
++                                        }
++                                    }
++                                    else -> {
++                                        val uri = Uri.parse(iconName)
++                                        context.contentResolver.openInputStream(uri)?.use { stream ->
++                                            BitmapFactory.decodeStream(stream)
+                                         }
+                                     }
+-                                } else {
+-                                    Box(Modifier.size(28f.dp))
+                                 }
+-                                BasicText(
+-                                    label,
+-                                    style = TextStyle(contentColor, 12f.sp)
+-                                )
++                                if (bitmap != null) {
++                                    val imageBitmap = bitmap.asImageBitmap()
++                                    iconBitmapCache[iconName] = imageBitmap
++                                    iconPainter = BitmapPainter(imageBitmap)
++                                }
++                            } catch (e: Exception) {
++                                Log.e("BottomTabs", "Failed to load icon: $iconName", e)
+                             }
+                         }
+                     }
++
++                    if (iconPainter != null) {
++                        if (iconTintEnabled) {
++                            val iconColorFilter = ColorFilter.tint(contentColor)
++                            Box(
++                                Modifier
++                                    .size(20f.dp)
++                                    .paint(iconPainter!!, contentScale = ContentScale.Fit, colorFilter = iconColorFilter)
++                            )
++                        } else {
++                            Box(
++                                Modifier
++                                    .size(20f.dp)
++                                    .paint(iconPainter!!, contentScale = ContentScale.Fit)
++                            )
++                        }
++                    } else {
++                        Box(Modifier.size(20f.dp))
++                    }
++                } else {
++                    val iconResId = context.resources.getIdentifier(
++                        iconName, "drawable", context.packageName
++                    )
++                    if (iconResId != 0) {
++                        val icon = painterResource(iconResId)
++                        if (iconTintEnabled) {
++                            val iconColorFilter = ColorFilter.tint(contentColor)
++                            Box(
++                                Modifier
++                                    .size(20f.dp)
++                                    .paint(icon, contentScale = ContentScale.Fit, colorFilter = iconColorFilter)
++                            )
++                        } else {
++                            Box(
++                                Modifier
++                                    .size(20f.dp)
++                                    .paint(icon, contentScale = ContentScale.Fit)
++                            )
++                        }
++                    } else {
++                        Box(Modifier.size(20f.dp))
++                    }
+                 }
++            } else {
++                Box(Modifier.size(20f.dp))
+             }
++            BasicText(
++                label,
++                style = TextStyle(contentColor, 12f.sp)
++            )
+         }
+     }
+ 
+     init {
+         addView(composeView)
++        (appContext.reactContext as? ReactContext)?.addLifecycleEventListener(this)
++    }
++
++    override fun onHostResume() {
++        if (isLiquidGlassActive) {
++            wakeUpCapture()
++            mainHandler.postDelayed({ wakeUpCapture() }, 100)
++            mainHandler.postDelayed({ wakeUpCapture() }, 300)
++            mainHandler.postDelayed({ wakeUpCapture() }, 600)
++        }
++    }
++
++    override fun onHostPause() {}
++
++    override fun onHostDestroy() {
++        (appContext.reactContext as? ReactContext)?.removeLifecycleEventListener(this)
++    }
++
++    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
++        super.onWindowFocusChanged(hasWindowFocus)
++        if (hasWindowFocus && isLiquidGlassActive) {
++            wakeUpCapture()
++            mainHandler.postDelayed({ wakeUpCapture() }, 100)
++            mainHandler.postDelayed({ wakeUpCapture() }, 300)
++        }
++    }
++
++    override fun onWindowVisibilityChanged(visibility: Int) {
++        super.onWindowVisibilityChanged(visibility)
++        if (visibility == View.VISIBLE && isLiquidGlassActive) {
++            wakeUpCapture()
++            mainHandler.postDelayed({ wakeUpCapture() }, 100)
++            mainHandler.postDelayed({ wakeUpCapture() }, 300)
++        }
++    }
++
++    override val shouldUseAndroidLayout: Boolean = true
++
++    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        val widthMode = MeasureSpec.getMode(widthMeasureSpec)
++        val widthSize = MeasureSpec.getSize(widthMeasureSpec)
++        val heightMode = MeasureSpec.getMode(heightMeasureSpec)
++        val heightSize = MeasureSpec.getSize(heightMeasureSpec)
++
++        val defaultHeightPx = (88f * context.resources.displayMetrics.density).roundToInt()
++        val targetHeight = if (layoutParams != null && layoutParams.height > 0) {
++            layoutParams.height
++        } else {
++            defaultHeightPx
++        }
++
++        val width = if (widthMode == MeasureSpec.EXACTLY) widthSize else widthSize.coerceAtLeast(1)
++        val height = when (heightMode) {
++            MeasureSpec.EXACTLY -> heightSize.coerceAtMost(targetHeight)
++            MeasureSpec.AT_MOST -> heightSize.coerceAtMost(targetHeight)
++            else -> targetHeight
++        }
++
++        setMeasuredDimension(width, height)
++        if (isAttachedToWindow) {
++            super.onMeasure(
++                MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
++                MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
++            )
++        }
++    }
++
++    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
++        super.onLayout(changed, left, top, right, bottom)
++        val w = right - left
++        val h = bottom - top
++        val defaultHeightPx = (88f * context.resources.displayMetrics.density).roundToInt()
++        val targetHeight = if (layoutParams != null && layoutParams.height > 0) {
++            layoutParams.height
++        } else {
++            defaultHeightPx
++        }
++        val clampedH = h.coerceAtMost(targetHeight)
++        if (isAttachedToWindow && w > 0 && clampedH > 0) {
++            composeView.measure(
++                MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
++                MeasureSpec.makeMeasureSpec(clampedH, MeasureSpec.EXACTLY)
++            )
++            composeView.layout(0, 0, w, clampedH)
++            if (changed && isLiquidGlassActive) {
++                wakeUpCapture()
++            }
++        }
++    }
++
++    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
++        if (isLiquidGlassActive) {
++            wakeUpCapture()
++        }
++        return super.dispatchTouchEvent(ev)
++    }
++
++    override fun onAttachedToWindow() {
++        super.onAttachedToWindow()
++        post {
++            val defaultHeightPx = (88f * context.resources.displayMetrics.density).roundToInt()
++            val targetHeight = if (layoutParams != null && layoutParams.height > 0) {
++                layoutParams.height
++            } else {
++                defaultHeightPx
++            }
++            val clampedH = height.coerceAtMost(targetHeight)
++            if (isAttachedToWindow && width > 0 && clampedH > 0) {
++                composeView.measure(
++                    MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
++                    MeasureSpec.makeMeasureSpec(clampedH, MeasureSpec.EXACTLY)
++                )
++                composeView.layout(0, 0, width, clampedH)
++            }
++        }
++        if (isLiquidGlassActive) {
++            attachListenersIfNeeded()
++            wakeUpCapture()
++            mainHandler.postDelayed({ wakeUpCapture() }, 150)
++            mainHandler.postDelayed({ wakeUpCapture() }, 400)
++            mainHandler.postDelayed({ wakeUpCapture() }, 800)
++        }
++    }
++
++    override fun onDetachedFromWindow() {
++        removeCallbacks(realtimeCaptureRunnable)
++        isFrameCaptureScheduled = false
++        isCapturing = false
++        detachListenersIfNeeded()
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            backdropRenderNode?.discardDisplayList()
++        }
++        backdropDrawInvalidator = 0
++        surfaceViewCaptures.clear()
++        inFlightSurfaceViewIds.clear()
++        super.onDetachedFromWindow()
+     }
+ 
+     fun updateProps(
+@@ -244,15 +573,278 @@ class BottomTabsContentView(context: Context, appContext: AppContext) : ExpoView
+         tabsCount: Int? = null,
+         tabLabels: List<String>? = null,
+         tabIcons: List<String>? = null,
+-        iconTintEnabled: Boolean? = null
++        activeTabIcons: List<String>? = null,
++        activeTabColor: String? = null,
++        iconTintEnabled: Boolean? = null,
++        isDark: Boolean? = null,
++        liquidGlassEnabled: Boolean? = null
+     ) {
++        val wasGlass = isLiquidGlassActive
++        val isGlass = (liquidGlassEnabled ?: props.liquidGlassEnabled) && isLiquidGlassSupported
+         props = props.copy(
+             selectedTabIndex = selectedTabIndex ?: props.selectedTabIndex,
+             tabsCount = tabsCount ?: props.tabsCount,
+             tabLabels = tabLabels ?: props.tabLabels,
+             tabIcons = tabIcons ?: props.tabIcons,
+-            iconTintEnabled = iconTintEnabled ?: props.iconTintEnabled
++            activeTabIcons = activeTabIcons ?: props.activeTabIcons,
++            activeTabColor = activeTabColor ?: props.activeTabColor,
++            iconTintEnabled = iconTintEnabled ?: props.iconTintEnabled,
++            isDark = if (isDark != null) isDark else props.isDark,
++            liquidGlassEnabled = liquidGlassEnabled ?: props.liquidGlassEnabled
+         )
++        if (isGlass) {
++            if (!wasGlass && isAttachedToWindow) {
++                attachListenersIfNeeded()
++            }
++            wakeUpCapture()
++        } else if (wasGlass) {
++            removeCallbacks(realtimeCaptureRunnable)
++            isFrameCaptureScheduled = false
++            isCapturing = false
++            detachListenersIfNeeded()
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                backdropRenderNode?.discardDisplayList()
++            }
++            backdropDrawInvalidator = 0
++            surfaceViewCaptures.clear()
++            inFlightSurfaceViewIds.clear()
++        }
+     }
+-}
+ 
++    // --- PixelCopy backdrop capture (from ExpoLiquidGlassNativeView) ---
++
++    private fun scheduleCapture() {
++        if (!isLiquidGlassActive) return
++        if (isFrameCaptureScheduled) return
++        isFrameCaptureScheduled = true
++        postOnAnimation(realtimeCaptureRunnable)
++    }
++
++    private fun requestBackdropCapture() {
++        if (!isLiquidGlassActive) return
++        if (width <= 0 || height <= 0) return
++
++        val defaultHeightPx = (88f * context.resources.displayMetrics.density).roundToInt()
++        val targetHeight = if (layoutParams != null && layoutParams.height > 0) {
++            layoutParams.height
++        } else {
++            defaultHeightPx
++        }
++        val w = width.coerceAtLeast(1)
++        val h = height.coerceAtMost(targetHeight).coerceAtLeast(1)
++
++        // Async PixelCopy for SurfaceViews (camera, video) that software canvas can't capture
++        captureSurfaceViewsAsync()
++
++        // Pure GPU DisplayList recording using RenderNode
++        if (recordBackdropToRenderNode(w, h)) {
++            backdropDrawInvalidator++
++        }
++    }
++
++    private fun recordBackdropToRenderNode(w: Int, h: Int): Boolean {
++        if (!isLiquidGlassActive || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
++        val node = backdropRenderNode ?: return false
++        val reactContext = appContext.reactContext as? ReactContext ?: return false
++        val activity = reactContext.currentActivity ?: return false
++        val rootView = activity.window?.decorView ?: return false
++        if (rootView.visibility != View.VISIBLE) return false
++
++        val viewLocation = scratchViewLocation
++        getLocationInWindow(viewLocation)
++        val rootLocation = scratchRootLocation
++        rootView.getLocationInWindow(rootLocation)
++
++        val barLeft = viewLocation[0]
++        val barTop = viewLocation[1]
++        val barRight = barLeft + w
++        val barBottom = barTop + h
++        val rootLeft = rootLocation[0]
++        val rootTop = rootLocation[1]
++
++        node.setPosition(0, 0, w, h)
++        val recordingCanvas = node.beginRecording(w, h)
++        try {
++            val defaultBgColor = if (props.isDark == true) {
++                android.graphics.Color.parseColor("#0A0A0A")
++            } else {
++                android.graphics.Color.parseColor("#FAFAF9")
++            }
++            recordingCanvas.drawColor(defaultBgColor)
++
++            recordingCanvas.translate(
++                -(barLeft - rootLeft).toFloat(),
++                -(barTop - rootTop).toFloat()
++            )
++            rootView.background?.draw(recordingCanvas)
++            if (rootView is ViewGroup) {
++                drawChildrenExcludingSelf(rootView, recordingCanvas, rootLeft, rootTop, barLeft, barTop, barRight, barBottom)
++            }
++        } catch (_: Exception) {
++            return false
++        } finally {
++            node.endRecording()
++        }
++        return true
++    }
++
++    private fun drawChildrenExcludingSelf(
++        parent: ViewGroup,
++        canvas: Canvas,
++        parentLocX: Int,
++        parentLocY: Int,
++        barLeft: Int,
++        barTop: Int,
++        barRight: Int,
++        barBottom: Int
++    ) {
++        val parentScrollX = parent.scrollX
++        val parentScrollY = parent.scrollY
++
++        for (i in 0 until parent.childCount) {
++            val child = parent.getChildAt(i)
++            if (child === this || child.visibility != View.VISIBLE || child.alpha <= 0.01f) continue
++            if (child.width <= 0 || child.height <= 0) continue
++
++            try {
++                // Compute relative position using parent's offset and scroll (zero allocation, no tree walking)
++                val dx = child.left + child.translationX.roundToInt() - parentScrollX
++                val dy = child.top + child.translationY.roundToInt() - parentScrollY
++
++                val childLeft = parentLocX + dx
++                val childTop = parentLocY + dy
++                val childRight = childLeft + child.width
++                val childBottom = childTop + child.height
++
++                // Spatial culling: skip any child completely outside the tab bar viewport
++                val overlaps = childRight > barLeft && childLeft < barRight && childBottom > barTop && childTop < barBottom
++                if (!overlaps) {
++                    continue
++                }
++
++                val saveCount = canvas.save()
++                try {
++                    canvas.translate(dx.toFloat(), dy.toFloat())
++                    if (child is SurfaceView) {
++                        // SurfaceView renders on a separate hardware surface — software canvas can't capture it.
++                        // Draw from async PixelCopy cache instead.
++                        surfaceViewCaptures[System.identityHashCode(child)]?.let { svBitmap ->
++                            if (!svBitmap.isRecycled) {
++                                canvas.drawBitmap(
++                                    svBitmap,
++                                    null,
++                                    android.graphics.Rect(0, 0, child.width, child.height),
++                                    null
++                                )
++                            }
++                        }
++                    } else if (isSvgView(child)) {
++                        child.draw(canvas)
++                    } else if (child is ViewGroup) {
++                        child.background?.let { bg ->
++                            val oldBounds = bg.copyBounds()
++                            bg.setBounds(0, 0, child.width, child.height)
++                            bg.draw(canvas)
++                            bg.bounds = oldBounds
++                        }
++                        drawChildrenExcludingSelf(child, canvas, childLeft, childTop, barLeft, barTop, barRight, barBottom)
++                    } else {
++                        child.draw(canvas)
++                    }
++                } finally {
++                    canvas.restoreToCount(saveCount)
++                }
++            } catch (_: Exception) {}
++        }
++    }
++
++    // --- Async PixelCopy for SurfaceView (camera, video, etc.) ---
++
++    private fun captureSurfaceViewsAsync() {
++        if (!isLiquidGlassActive || !isAttachedToWindow) return
++        val reactContext = appContext.reactContext as? ReactContext ?: return
++        val activity = reactContext.currentActivity ?: return
++        val window = activity.window ?: return
++        val decorView = window.peekDecorView() ?: return
++        if (!decorView.isAttachedToWindow) return
++        val rootView = decorView
++
++        val viewLocation = IntArray(2)
++        getLocationInWindow(viewLocation)
++        val barLeft = viewLocation[0]
++        val barTop = viewLocation[1]
++        val barRight = barLeft + width
++        val barBottom = barTop + height
++
++        val surfaceViews = mutableListOf<SurfaceView>()
++        findOverlappingSurfaceViews(rootView, surfaceViews, barLeft, barTop, barRight, barBottom)
++        if (surfaceViews.isEmpty()) {
++            if (surfaceViewCaptures.isNotEmpty()) surfaceViewCaptures.clear()
++            return
++        }
++
++        val activeIds = mutableSetOf<Int>()
++        for (sv in surfaceViews) {
++            val id = System.identityHashCode(sv)
++            activeIds.add(id)
++            if (sv.width <= 0 || sv.height <= 0) continue
++            if (!sv.holder.surface.isValid) continue
++            if (inFlightSurfaceViewIds.contains(id)) continue
++
++            try {
++                val targetW = (sv.width * CAPTURE_SCALE).roundToInt().coerceAtLeast(1)
++                val targetH = (sv.height * CAPTURE_SCALE).roundToInt().coerceAtLeast(1)
++                val existing = surfaceViewCaptures[id]
++                val bitmap = if (existing != null && !existing.isRecycled &&
++                    existing.width == targetW && existing.height == targetH
++                ) {
++                    existing
++                } else {
++                    Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
++                }
++
++                inFlightSurfaceViewIds.add(id)
++                PixelCopy.request(sv, bitmap, { result ->
++                    inFlightSurfaceViewIds.remove(id)
++                    if (result == PixelCopy.SUCCESS && !bitmap.isRecycled && isAttachedToWindow) {
++                        surfaceViewCaptures[id] = bitmap
++                    }
++                }, mainHandler)
++            } catch (_: Exception) {
++                inFlightSurfaceViewIds.remove(id)
++            }
++        }
++
++        // Clean up stale entries for SurfaceViews no longer overlapping without manual recycle().
++        // Let Android GC / NativeAllocationRegistry safely reclaim memory without race condition.
++        val staleIds = surfaceViewCaptures.keys - activeIds
++        for (id in staleIds) {
++            if (!inFlightSurfaceViewIds.contains(id)) {
++                surfaceViewCaptures.remove(id)
++            }
++        }
++    }
++
++    private fun findOverlappingSurfaceViews(
++        view: View,
++        result: MutableList<SurfaceView>,
++        barLeft: Int, barTop: Int, barRight: Int, barBottom: Int
++    ) {
++        if (view === this || view.visibility != View.VISIBLE) return
++        if (view is SurfaceView) {
++            val loc = IntArray(2)
++            view.getLocationInWindow(loc)
++            val overlaps = loc[0] + view.width > barLeft && loc[0] < barRight &&
++                    loc[1] + view.height > barTop && loc[1] < barBottom
++            if (overlaps) result.add(view)
++            return
++        }
++        if (view is ViewGroup) {
++            for (i in 0 until view.childCount) {
++                findOverlappingSurfaceViews(view.getChildAt(i), result, barLeft, barTop, barRight, barBottom)
++            }
++        }
++    }
++
++
++}
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/ExpoLiquidGlassNativeModule.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/ExpoLiquidGlassNativeModule.kt
+index 3785a8e..cba9e0c 100644
+--- a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/ExpoLiquidGlassNativeModule.kt
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/ExpoLiquidGlassNativeModule.kt
+@@ -186,10 +186,138 @@ class ExpoLiquidGlassNativeModule : Module() {
+       Prop("tabIcons") { view: BottomTabsContentView, icons: List<String>? ->
+         view.updateProps(tabIcons = icons)
+       }
++      Prop("activeTabIcons") { view: BottomTabsContentView, icons: List<String>? ->
++        view.updateProps(activeTabIcons = icons)
++      }
++      Prop("activeTabColor") { view: BottomTabsContentView, color: String? ->
++        view.updateProps(activeTabColor = color)
++      }
+       Prop("iconTintEnabled") { view: BottomTabsContentView, enabled: Boolean ->
+         view.updateProps(iconTintEnabled = enabled)
+       }
++      Prop("isDark") { view: BottomTabsContentView, dark: Boolean ->
++        view.updateProps(isDark = dark)
++      }
++      Prop("liquidGlassEnabled") { view: BottomTabsContentView, enabled: Boolean ->
++        view.updateProps(liquidGlassEnabled = enabled)
++      }
+       Events("onTabSelected")
+     }
++
++    // LiquidToggleView
++    View(LiquidToggleView::class) {
++      Prop("value") { view: LiquidToggleView, value: Boolean ->
++        view.updateProps(value = value)
++      }
++      Prop("trackColor") { view: LiquidToggleView, trackColor: String? ->
++        view.updateProps(trackColor = trackColor)
++      }
++      Prop("trackOffColor") { view: LiquidToggleView, trackOffColor: String? ->
++        view.updateProps(trackOffColor = trackOffColor)
++      }
++      Prop("containerBackgroundColor") { view: LiquidToggleView, color: String? ->
++        view.updateProps(containerBackgroundColor = color)
++      }
++      Prop("isDark") { view: LiquidToggleView, isDark: Boolean? ->
++        view.updateProps(isDark = isDark)
++      }
++      Prop("trackWidth") { view: LiquidToggleView, width: Double? ->
++        view.updateProps(trackWidth = width?.toFloat())
++      }
++      Prop("trackHeight") { view: LiquidToggleView, height: Double? ->
++        view.updateProps(trackHeight = height?.toFloat())
++      }
++      Prop("thumbWidth") { view: LiquidToggleView, width: Double? ->
++        view.updateProps(thumbWidth = width?.toFloat())
++      }
++      Prop("thumbHeight") { view: LiquidToggleView, height: Double? ->
++        view.updateProps(thumbHeight = height?.toFloat())
++      }
++      Prop("pressedScale") { view: LiquidToggleView, scale: Double? ->
++        view.updateProps(pressedScale = scale?.toFloat())
++      }
++      Prop("disabled") { view: LiquidToggleView, disabled: Boolean ->
++        view.updateProps(disabled = disabled)
++      }
++      Events("onValueChange")
++    }
++
++    // LiquidButtonView
++    View(LiquidButtonView::class) {
++      Prop("title") { view: LiquidButtonView, title: String? ->
++        view.updateProps(title = title)
++      }
++      Prop("titleColor") { view: LiquidButtonView, color: String? ->
++        view.updateProps(titleColor = color)
++      }
++      Prop("fontSize") { view: LiquidButtonView, size: Double? ->
++        view.updateProps(fontSize = size?.toFloat())
++      }
++      Prop("tint") { view: LiquidButtonView, tint: String? ->
++        view.updateProps(tint = tint)
++      }
++      Prop("surfaceColor") { view: LiquidButtonView, surfaceColor: String? ->
++        view.updateProps(surfaceColor = surfaceColor)
++      }
++      Prop("blurRadius") { view: LiquidButtonView, blurRadius: Double? ->
++        view.updateProps(blurRadius = blurRadius?.toFloat())
++      }
++      Prop("lensX") { view: LiquidButtonView, lensX: Double? ->
++        view.updateProps(lensX = lensX?.toFloat())
++      }
++      Prop("lensY") { view: LiquidButtonView, lensY: Double? ->
++        view.updateProps(lensY = lensY?.toFloat())
++      }
++      Prop("isInteractive") { view: LiquidButtonView, interactive: Boolean? ->
++        view.updateProps(isInteractive = interactive)
++      }
++      Prop("containerBackgroundColor") { view: LiquidButtonView, color: String? ->
++        view.updateProps(containerBackgroundColor = color)
++      }
++      Prop("isDark") { view: LiquidButtonView, isDark: Boolean? ->
++        view.updateProps(isDark = isDark)
++      }
++      Prop("buttonHeight") { view: LiquidButtonView, height: Double? ->
++        view.updateProps(buttonHeight = height?.toFloat())
++      }
++      Prop("buttonWidth") { view: LiquidButtonView, width: Double? ->
++        view.updateProps(buttonWidth = width?.toFloat())
++      }
++      Prop("disabled") { view: LiquidButtonView, disabled: Boolean ->
++        view.updateProps(disabled = disabled)
++      }
++      Events("onPress")
++    }
++
++    // LiquidConfirmationModalView
++    View(LiquidConfirmationModalView::class) {
++      Prop("visible") { view: LiquidConfirmationModalView, visible: Boolean ->
++        view.updateProps(visible = visible)
++      }
++      Prop("title") { view: LiquidConfirmationModalView, title: String? ->
++        view.updateProps(title = title)
++      }
++      Prop("message") { view: LiquidConfirmationModalView, message: String? ->
++        view.updateProps(message = message)
++      }
++      Prop("confirmText") { view: LiquidConfirmationModalView, confirmText: String? ->
++        view.updateProps(confirmText = confirmText)
++      }
++      Prop("cancelText") { view: LiquidConfirmationModalView, cancelText: String? ->
++        view.updateProps(cancelText = cancelText)
++      }
++      Prop("isDark") { view: LiquidConfirmationModalView, isDark: Boolean? ->
++        view.updateProps(isDark = isDark)
++      }
++      Prop("containerBackgroundColor") { view: LiquidConfirmationModalView, color: String? ->
++        view.updateProps(containerBackgroundColor = color)
++      }
++      Prop("position") { view: LiquidConfirmationModalView, position: String? ->
++        view.updateProps(position = position)
++      }
++      Events("onConfirm", "onCancel")
++    }
+   }
+ }
++
++
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/ExpoLiquidGlassNativeView.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/ExpoLiquidGlassNativeView.kt
+index e6c424b..903e104 100644
+--- a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/ExpoLiquidGlassNativeView.kt
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/ExpoLiquidGlassNativeView.kt
+@@ -221,6 +221,15 @@ open class ExpoLiquidGlassNativeView(context: Context, appContext: AppContext) :
+     requestBackdropCapture()
+   }
+ 
++  override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++    val width = MeasureSpec.getSize(widthMeasureSpec)
++    val height = MeasureSpec.getSize(heightMeasureSpec)
++    setMeasuredDimension(width, height)
++    if (isAttachedToWindow) {
++      super.onMeasure(widthMeasureSpec, heightMeasureSpec)
++    }
++  }
++
+   override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+     super.onLayout(changed, left, top, right, bottom)
+     updatePresentationHost()
+@@ -336,7 +345,10 @@ open class ExpoLiquidGlassNativeView(context: Context, appContext: AppContext) :
+         val saveCount = canvas.save()
+         try {
+           canvas.translate(childOffsetX.toFloat(), childOffsetY.toFloat())
+-          if (child is ViewGroup) {
++          val isSvg = child.javaClass.name.contains("Svg", ignoreCase = true)
++          if (isSvg) {
++            child.draw(canvas)
++          } else if (child is ViewGroup) {
+             val childParentLocation = IntArray(2)
+             child.getLocationInWindow(childParentLocation)
+             drawViewGroupChildren(child, canvas, excludeViews, childParentLocation)
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/LiquidButtonView.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/LiquidButtonView.kt
+new file mode 100644
+index 0000000..e7f15f2
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/LiquidButtonView.kt
+@@ -0,0 +1,321 @@
++package expo.modules.liquidglassnative
++
++import android.app.Activity
++import android.content.Context
++import android.content.ContextWrapper
++import android.graphics.Canvas
++import android.graphics.Color as AndroidColor
++import android.os.Handler
++import android.os.Looper
++import android.view.MotionEvent
++import android.view.View
++import androidx.compose.foundation.Canvas as ComposeCanvas
++import androidx.compose.foundation.isSystemInDarkTheme
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.text.BasicText
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.graphics.Path
++import androidx.compose.ui.graphics.StrokeCap
++import androidx.compose.ui.graphics.StrokeJoin
++import androidx.compose.ui.graphics.drawscope.Stroke
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.isSpecified
++import androidx.compose.ui.platform.ComposeView
++import androidx.compose.ui.platform.ViewCompositionStrategy
++import androidx.compose.ui.text.TextStyle
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import androidx.lifecycle.LifecycleOwner
++import androidx.lifecycle.setViewTreeLifecycleOwner
++import androidx.savedstate.SavedStateRegistryOwner
++import androidx.savedstate.setViewTreeSavedStateRegistryOwner
++import com.facebook.react.bridge.ReactContext
++import com.kyant.backdrop.backdrops.rememberCanvasBackdrop
++import expo.modules.kotlin.AppContext
++import expo.modules.kotlin.viewevent.EventDispatcher
++import expo.modules.kotlin.views.ExpoView
++import expo.modules.liquidglassnative.components.LiquidButton
++
++class LiquidButtonView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
++    private val onPress by EventDispatcher<Map<String, Any>>()
++
++    private data class ButtonProps(
++        val title: String = "Liquid Button",
++        val titleColor: Color = Color.Unspecified,
++        val fontSize: Float = 16f,
++        val tint: Color = Color.Unspecified,
++        val surfaceColor: Color = Color.Unspecified,
++        val blurRadius: Float = Float.NaN,
++        val lensX: Float = Float.NaN,
++        val lensY: Float = Float.NaN,
++        val isInteractive: Boolean = true,
++        val containerBackgroundColor: Color = Color.Unspecified,
++        val isDark: Boolean? = null,
++        val buttonHeight: Float = 56f,
++        val buttonWidth: Float = 0f,
++        val disabled: Boolean = false
++    )
++
++    private var props by mutableStateOf(ButtonProps())
++
++    override val shouldUseAndroidLayout: Boolean = true
++
++    private val composeView = ComposeView(context).apply {
++        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
++        isClickable = true
++        isFocusable = false
++        setBackgroundColor(AndroidColor.TRANSPARENT)
++
++        val activity = resolveActivity()
++        if (activity is LifecycleOwner && activity is SavedStateRegistryOwner) {
++            setViewTreeLifecycleOwner(activity)
++            setViewTreeSavedStateRegistryOwner(activity)
++            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(activity.lifecycle))
++            addOnAttachStateChangeListener(DetachReattachListener { disposeComposition() })
++        } else {
++            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
++            addOnAttachStateChangeListener(DetachReattachListener { disposeComposition() })
++        }
++
++        setContent {
++            val isLightTheme = !(props.isDark ?: isSystemInDarkTheme())
++            val defaultBg = if (isLightTheme) Color.White else Color(0xFF1E1E1E)
++            val bg = if (props.containerBackgroundColor.isSpecified && props.containerBackgroundColor != Color.Transparent) {
++                props.containerBackgroundColor
++            } else {
++                defaultBg
++            }
++
++            val effectiveTitleColor = when {
++                props.titleColor.isSpecified -> props.titleColor
++                isLightTheme -> Color(0xFF1A1A1A)
++                else -> Color.White
++            }
++
++            Box(
++                modifier = Modifier.fillMaxSize(),
++                contentAlignment = Alignment.Center
++            ) {
++                val buttonModifier = if (props.buttonWidth > 0f) {
++                    Modifier.width(props.buttonWidth.dp)
++                } else {
++                    Modifier
++                }
++
++                LiquidButton(
++                    onClick = {
++                        if (!props.disabled) {
++                            onPress(mapOf())
++                        }
++                    },
++                    backdrop = rememberCanvasBackdrop { drawRect(bg) },
++                    isInteractive = props.isInteractive && !props.disabled,
++                    tint = props.tint,
++                    surfaceColor = props.surfaceColor,
++                    blurRadius = props.blurRadius,
++                    lensX = props.lensX,
++                    lensY = props.lensY,
++                    buttonHeight = (if (props.buttonHeight > 0f) props.buttonHeight else 56f).dp,
++                    modifier = buttonModifier
++                ) {
++                if (props.title == "backspace" || props.title == "⌫") {
++                    ComposeCanvas(modifier = Modifier.size(24.dp)) {
++                        val w = size.width
++                        val h = size.height
++                        val strokeWidth = 2.dp.toPx()
++                        val cornerRadius = 3.dp.toPx()
++
++                        val path = Path().apply {
++                            moveTo(w * 0.32f, 0f)
++                            lineTo(w - cornerRadius, 0f)
++                            quadraticBezierTo(w, 0f, w, cornerRadius)
++                            lineTo(w, h - cornerRadius)
++                            quadraticBezierTo(w, h, w - cornerRadius, h)
++                            lineTo(w * 0.32f, h)
++                            lineTo(0f, h * 0.5f)
++                            close()
++                        }
++                        drawPath(
++                            path = path,
++                            color = effectiveTitleColor,
++                            style = Stroke(
++                                width = strokeWidth,
++                                cap = StrokeCap.Round,
++                                join = StrokeJoin.Round
++                            )
++                        )
++
++                        // The 'X' inside
++                        val xCenter = w * 0.62f
++                        val yCenter = h * 0.5f
++                        val xSize = 4f.dp.toPx()
++                        drawLine(
++                            color = effectiveTitleColor,
++                            start = Offset(xCenter - xSize, yCenter - xSize),
++                            end = Offset(xCenter + xSize, yCenter + xSize),
++                            strokeWidth = strokeWidth,
++                            cap = StrokeCap.Round
++                        )
++                        drawLine(
++                            color = effectiveTitleColor,
++                            start = Offset(xCenter - xSize, yCenter + xSize),
++                            end = Offset(xCenter + xSize, yCenter - xSize),
++                            strokeWidth = strokeWidth,
++                            cap = StrokeCap.Round
++                        )
++                    }
++                } else {
++                    BasicText(
++                        text = props.title,
++                        style = TextStyle(
++                            color = effectiveTitleColor,
++                            fontSize = (if (props.fontSize > 0f) props.fontSize else 16f).sp,
++                            fontWeight = FontWeight.SemiBold
++                        )
++                    )
++                }
++            }
++        }
++    }
++}
++
++    init {
++        clipChildren = false
++        clipToPadding = false
++        setBackgroundColor(AndroidColor.TRANSPARENT)
++        addOnAttachStateChangeListener(DetachReattachListener { requestLayout() })
++        addView(composeView)
++    }
++
++    override fun dispatchDraw(canvas: Canvas) {
++        if (canvas.isHardwareAccelerated) {
++            super.dispatchDraw(canvas)
++        }
++    }
++
++    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
++        when (ev.actionMasked) {
++            MotionEvent.ACTION_DOWN -> {
++                parent?.requestDisallowInterceptTouchEvent(true)
++            }
++            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                parent?.requestDisallowInterceptTouchEvent(false)
++            }
++        }
++        return super.dispatchTouchEvent(ev)
++    }
++
++    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        if (!isAttachedToWindow) {
++            setMeasuredDimension(
++                MeasureSpec.getSize(widthMeasureSpec),
++                MeasureSpec.getSize(heightMeasureSpec)
++            )
++            return
++        }
++        val width = MeasureSpec.getSize(widthMeasureSpec)
++        val height = MeasureSpec.getSize(heightMeasureSpec)
++        setMeasuredDimension(width, height)
++        composeView.measure(
++            MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
++            MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
++        )
++    }
++
++    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
++        if (!isAttachedToWindow) return
++        super.onLayout(changed, left, top, right, bottom)
++        composeView.layout(0, 0, right - left, bottom - top)
++    }
++
++    private fun resolveActivity(): Activity? {
++        return appContext.currentActivity
++            ?: (appContext.reactContext as? ReactContext)?.currentActivity
++            ?: findActivity(context)
++    }
++
++    private fun findActivity(ctx: Context): Activity? {
++        var current: Context? = ctx
++        while (current is ContextWrapper) {
++            if (current is Activity) return current
++            current = current.baseContext
++        }
++        return null
++    }
++
++    fun updateProps(
++        title: String? = null,
++        titleColor: String? = null,
++        fontSize: Float? = null,
++        tint: String? = null,
++        surfaceColor: String? = null,
++        blurRadius: Float? = null,
++        lensX: Float? = null,
++        lensY: Float? = null,
++        isInteractive: Boolean? = null,
++        containerBackgroundColor: String? = null,
++        isDark: Boolean? = null,
++        buttonHeight: Float? = null,
++        buttonWidth: Float? = null,
++        disabled: Boolean? = null
++    ) {
++        props = props.copy(
++            title = title ?: props.title,
++            titleColor = titleColor?.toComposeColor() ?: props.titleColor,
++            fontSize = fontSize ?: props.fontSize,
++            tint = tint?.toComposeColor() ?: props.tint,
++            surfaceColor = surfaceColor?.toComposeColor() ?: props.surfaceColor,
++            blurRadius = blurRadius ?: props.blurRadius,
++            lensX = lensX ?: props.lensX,
++            lensY = lensY ?: props.lensY,
++            isInteractive = isInteractive ?: props.isInteractive,
++            containerBackgroundColor = containerBackgroundColor?.toComposeColor() ?: props.containerBackgroundColor,
++            isDark = isDark ?: props.isDark,
++            buttonHeight = buttonHeight ?: props.buttonHeight,
++            buttonWidth = buttonWidth ?: props.buttonWidth,
++            disabled = disabled ?: props.disabled
++        )
++    }
++
++    private fun String.toComposeColor(): Color {
++        return try {
++            Color(AndroidColor.parseColor(this))
++        } catch (_: Exception) {
++            Color.Unspecified
++        }
++    }
++
++    private class DetachReattachListener(
++        private val onAttachAfterDetachment: () -> Unit
++    ) : View.OnAttachStateChangeListener {
++        private var shouldRunOnAttach = false
++        private var detachGeneration = 0
++        private val handler = Handler(Looper.getMainLooper())
++
++        override fun onViewAttachedToWindow(v: View) {
++            detachGeneration += 1
++            if (shouldRunOnAttach) {
++                shouldRunOnAttach = false
++                onAttachAfterDetachment()
++            }
++        }
++
++        override fun onViewDetachedFromWindow(v: View) {
++            val generation = ++detachGeneration
++            handler.post {
++                if (detachGeneration == generation && !v.isAttachedToWindow) {
++                    shouldRunOnAttach = true
++                }
++            }
++        }
++    }
++}
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/LiquidConfirmationModalView.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/LiquidConfirmationModalView.kt
+new file mode 100644
+index 0000000..7ecafdb
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/LiquidConfirmationModalView.kt
+@@ -0,0 +1,436 @@
++package expo.modules.liquidglassnative
++
++import android.app.Activity
++import android.content.Context
++import android.content.ContextWrapper
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Rect
++import android.graphics.Color as AndroidColor
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.view.MotionEvent
++import android.view.PixelCopy
++import android.view.View
++import android.view.ViewGroup
++import androidx.compose.foundation.isSystemInDarkTheme
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.asImageBitmap
++import androidx.compose.ui.graphics.isSpecified
++import androidx.compose.ui.platform.ComposeView
++import androidx.compose.ui.platform.ViewCompositionStrategy
++import androidx.compose.ui.unit.IntOffset
++import androidx.compose.ui.unit.IntSize
++import androidx.lifecycle.LifecycleOwner
++import androidx.lifecycle.setViewTreeLifecycleOwner
++import androidx.savedstate.SavedStateRegistryOwner
++import androidx.savedstate.setViewTreeSavedStateRegistryOwner
++import com.facebook.react.bridge.ReactContext
++import com.kyant.backdrop.backdrops.layerBackdrop
++import com.kyant.backdrop.backdrops.rememberLayerBackdrop
++import expo.modules.kotlin.AppContext
++import expo.modules.kotlin.viewevent.EventDispatcher
++import expo.modules.kotlin.views.ExpoView
++import expo.modules.liquidglassnative.components.LiquidConfirmationModal
++import kotlin.math.roundToInt
++
++private const val MODAL_CAPTURE_SCALE = 0.5f
++
++class LiquidConfirmationModalView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
++    private val onConfirm by EventDispatcher<Map<String, Any>>()
++    private val onCancel by EventDispatcher<Map<String, Any>>()
++
++    private data class ModalProps(
++        val visible: Boolean = false,
++        val title: String = "Dialog Title",
++        val message: String = "Bạn có chắc chắn muốn thực hiện thao tác này?",
++        val confirmText: String = "Okay",
++        val cancelText: String = "Cancel",
++        val isDark: Boolean? = null,
++        val containerBackgroundColor: Color = Color.Unspecified,
++        val position: String = "bottom"
++    )
++
++    private var props by mutableStateOf(ModalProps())
++    private var cachedBackdropBitmap by mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
++    private var reusableCaptureBitmap: Bitmap? = null
++    private var isPixelCopyInFlight = false
++    private val mainHandler = Handler(Looper.getMainLooper())
++
++    override val shouldUseAndroidLayout: Boolean = true
++
++    private val composeView = ComposeView(context).apply {
++        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
++        isClickable = false
++        isFocusable = false
++        setBackgroundColor(AndroidColor.TRANSPARENT)
++
++        val activity = resolveActivity()
++        if (activity is LifecycleOwner && activity is SavedStateRegistryOwner) {
++            setViewTreeLifecycleOwner(activity)
++            setViewTreeSavedStateRegistryOwner(activity)
++            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(activity.lifecycle))
++            addOnAttachStateChangeListener(DetachReattachListener { disposeComposition() })
++        } else {
++            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
++            addOnAttachStateChangeListener(DetachReattachListener { disposeComposition() })
++        }
++
++        setContent {
++            val isLightTheme = !(props.isDark ?: isSystemInDarkTheme())
++            val defaultBg = if (isLightTheme) Color.White else Color(0xFF1E1E1E)
++            val bg = if (props.containerBackgroundColor.isSpecified && props.containerBackgroundColor != Color.Transparent) {
++                props.containerBackgroundColor
++            } else {
++                defaultBg
++            }
++
++            val backdrop = rememberLayerBackdrop(
++                onDraw = {
++                    cachedBackdropBitmap?.let { imageBitmap ->
++                        drawImage(
++                            image = imageBitmap,
++                            srcOffset = IntOffset.Zero,
++                            srcSize = IntSize(imageBitmap.width, imageBitmap.height),
++                            dstOffset = IntOffset.Zero,
++                            dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
++                        )
++                    } ?: drawRect(bg)
++                }
++            )
++
++            Box(modifier = Modifier.fillMaxSize()) {
++                // Background sampling layer that registers backdrop coordinates and records bitmap
++                Box(
++                    modifier = Modifier
++                        .fillMaxSize()
++                        .layerBackdrop(backdrop)
++                )
++
++                // The frosted liquid glass dialog
++                LiquidConfirmationModal(
++                    visible = props.visible,
++                    onCancel = { onCancel(mapOf()) },
++                    onConfirm = { onConfirm(mapOf()) },
++                    backdrop = backdrop,
++                    title = props.title,
++                    message = props.message,
++                    confirmText = props.confirmText,
++                    cancelText = props.cancelText,
++                    isDark = props.isDark,
++                    position = props.position
++                )
++            }
++        }
++    }
++
++    init {
++        clipChildren = false
++        clipToPadding = false
++        setBackgroundColor(AndroidColor.TRANSPARENT)
++        addOnAttachStateChangeListener(DetachReattachListener { requestLayout() })
++        addView(composeView)
++    }
++
++    override fun dispatchDraw(canvas: Canvas) {
++        if (canvas.isHardwareAccelerated) {
++            super.dispatchDraw(canvas)
++        }
++    }
++
++    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
++        if (!props.visible) {
++            return false
++        }
++        return super.dispatchTouchEvent(ev)
++    }
++
++    override fun onAttachedToWindow() {
++        super.onAttachedToWindow()
++        if (props.visible) {
++            post { requestBackdropCapture() }
++        }
++    }
++
++    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        if (!isAttachedToWindow) {
++            setMeasuredDimension(
++                MeasureSpec.getSize(widthMeasureSpec),
++                MeasureSpec.getSize(heightMeasureSpec)
++            )
++            return
++        }
++        val width = MeasureSpec.getSize(widthMeasureSpec)
++        val height = MeasureSpec.getSize(heightMeasureSpec)
++        setMeasuredDimension(width, height)
++        composeView.measure(
++            MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
++            MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
++        )
++    }
++
++    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
++        if (!isAttachedToWindow) return
++        super.onLayout(changed, left, top, right, bottom)
++        composeView.layout(0, 0, right - left, bottom - top)
++        if (props.visible) {
++            requestBackdropCapture()
++        }
++    }
++
++    private fun resolveActivity(): Activity? {
++        return appContext.currentActivity
++            ?: (appContext.reactContext as? ReactContext)?.currentActivity
++            ?: findActivity(context)
++    }
++
++    private fun findActivity(ctx: Context): Activity? {
++        var current: Context? = ctx
++        while (current is ContextWrapper) {
++            if (current is Activity) return current
++            current = current.baseContext
++        }
++        return null
++    }
++
++    private fun requestBackdropCapture() {
++        if (width <= 0 || height <= 0) return
++
++        // 1. Synchronously capture via view hierarchy traversal first (0 latency)
++        val directBitmap = captureBackdropBitmap()
++        if (directBitmap != null) {
++            cachedBackdropBitmap = directBitmap.asImageBitmap()
++        }
++
++        // 2. Also trigger PixelCopy if available
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            requestPixelCopyBackdrop()
++        }
++    }
++
++    private fun requestPixelCopyBackdrop(): Boolean {
++        if (isPixelCopyInFlight) return true
++
++        val activity = resolveActivity() ?: return false
++        val window = activity.window ?: return false
++        val decorView = window.peekDecorView() ?: return false
++        if (!decorView.isAttachedToWindow) return false
++
++        val viewLocation = IntArray(2)
++        getLocationInWindow(viewLocation)
++        val srcRect = Rect(
++            viewLocation[0],
++            viewLocation[1],
++            viewLocation[0] + width,
++            viewLocation[1] + height
++        )
++
++        val bitmapWidthPx = (width * MODAL_CAPTURE_SCALE).roundToInt().coerceAtLeast(1)
++        val bitmapHeightPx = (height * MODAL_CAPTURE_SCALE).roundToInt().coerceAtLeast(1)
++        val bitmap = obtainReusableCaptureBitmap(bitmapWidthPx, bitmapHeightPx) ?: return false
++
++        isPixelCopyInFlight = true
++        return try {
++            PixelCopy.request(window, srcRect, bitmap, { copyResult ->
++                isPixelCopyInFlight = false
++                if (copyResult == PixelCopy.SUCCESS) {
++                    cachedBackdropBitmap = bitmap.asImageBitmap()
++                }
++            }, mainHandler)
++            true
++        } catch (_: Exception) {
++            isPixelCopyInFlight = false
++            false
++        }
++    }
++
++    private fun captureBackdropBitmap(): Bitmap? {
++        return try {
++            val activity = resolveActivity() ?: return null
++            val rootView = activity.window?.decorView ?: return null
++            val excludedViews = collectOverlayExclusionSet(rootView)
++
++            val curWidth = width.coerceAtLeast(1)
++            val curHeight = height.coerceAtLeast(1)
++            if (curWidth <= 0 || curHeight <= 0 || rootView.visibility != View.VISIBLE) return null
++
++            val bitmapWidth = (curWidth * MODAL_CAPTURE_SCALE).roundToInt().coerceAtLeast(1)
++            val bitmapHeight = (curHeight * MODAL_CAPTURE_SCALE).roundToInt().coerceAtLeast(1)
++            val bitmap = obtainReusableCaptureBitmap(bitmapWidth, bitmapHeight) ?: return null
++            val canvas = Canvas(bitmap)
++            canvas.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
++
++            val viewLocation = IntArray(2)
++            getLocationInWindow(viewLocation)
++            val rootLocation = IntArray(2)
++            rootView.getLocationInWindow(rootLocation)
++
++            val saveCount = canvas.save()
++            try {
++                val offsetX = viewLocation[0] - rootLocation[0]
++                val offsetY = viewLocation[1] - rootLocation[1]
++                canvas.scale(MODAL_CAPTURE_SCALE, MODAL_CAPTURE_SCALE)
++                canvas.translate(-offsetX.toFloat(), -offsetY.toFloat())
++                rootView.background?.draw(canvas)
++                if (rootView is ViewGroup) {
++                    drawViewGroupChildren(rootView, canvas, excludedViews, rootLocation)
++                } else if (rootView != this) {
++                    rootView.draw(canvas)
++                }
++            } finally {
++                canvas.restoreToCount(saveCount)
++            }
++            bitmap
++        } catch (_: Exception) {
++            null
++        }
++    }
++
++    private fun collectOverlayExclusionSet(rootView: View): Set<View> {
++        val excludedViews = linkedSetOf<View>()
++        excludedViews += this
++
++        var current: View = this
++        while (current !== rootView) {
++            val parent = current.parent as? ViewGroup ?: break
++            val currentIndex = parent.indexOfChild(current)
++            if (currentIndex >= 0) {
++                for (index in currentIndex + 1 until parent.childCount) {
++                    collectViewSubtree(parent.getChildAt(index), excludedViews)
++                }
++            }
++            current = parent
++        }
++
++        return excludedViews
++    }
++
++    private fun collectViewSubtree(view: View, excludedViews: MutableSet<View>) {
++        excludedViews += view
++        if (view is ViewGroup) {
++            for (index in 0 until view.childCount) {
++                collectViewSubtree(view.getChildAt(index), excludedViews)
++            }
++        }
++    }
++
++    private fun drawViewGroupChildren(
++        parent: ViewGroup,
++        canvas: Canvas,
++        excludeViews: Set<View>,
++        parentLocation: IntArray
++    ) {
++        for (index in 0 until parent.childCount) {
++            val child = parent.getChildAt(index)
++            if (child in excludeViews || child.visibility != View.VISIBLE) {
++                continue
++            }
++
++            try {
++                val childLocation = IntArray(2)
++                child.getLocationInWindow(childLocation)
++                val childOffsetX = childLocation[0] - parentLocation[0]
++                val childOffsetY = childLocation[1] - parentLocation[1]
++
++                val saveCount = canvas.save()
++                try {
++                    canvas.translate(childOffsetX.toFloat(), childOffsetY.toFloat())
++                    val isSvg = child.javaClass.name.contains("Svg", ignoreCase = true)
++                    if (isSvg) {
++                        child.draw(canvas)
++                    } else if (child is ViewGroup) {
++                        val childParentLocation = IntArray(2)
++                        child.getLocationInWindow(childParentLocation)
++                        drawViewGroupChildren(child, canvas, excludeViews, childParentLocation)
++                    } else {
++                        child.draw(canvas)
++                    }
++                } finally {
++                    canvas.restoreToCount(saveCount)
++                }
++            } catch (_: Exception) {
++            }
++        }
++    }
++
++    private fun obtainReusableCaptureBitmap(w: Int, h: Int): Bitmap? {
++        val currentBitmap = reusableCaptureBitmap
++        if (currentBitmap != null && currentBitmap.width == w && currentBitmap.height == h && !currentBitmap.isRecycled) {
++            return currentBitmap
++        }
++        return try {
++            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
++                reusableCaptureBitmap = it
++            }
++        } catch (_: OutOfMemoryError) {
++            reusableCaptureBitmap = null
++            null
++        }
++    }
++
++    fun updateProps(
++        visible: Boolean? = null,
++        title: String? = null,
++        message: String? = null,
++        confirmText: String? = null,
++        cancelText: String? = null,
++        isDark: Boolean? = null,
++        containerBackgroundColor: String? = null,
++        position: String? = null
++    ) {
++        val wasVisible = props.visible
++        props = props.copy(
++            visible = visible ?: props.visible,
++            title = title ?: props.title,
++            message = message ?: props.message,
++            confirmText = confirmText ?: props.confirmText,
++            cancelText = cancelText ?: props.cancelText,
++            isDark = isDark ?: props.isDark,
++            containerBackgroundColor = containerBackgroundColor?.toComposeColor() ?: props.containerBackgroundColor,
++            position = position ?: props.position
++        )
++        if (!wasVisible && (visible == true)) {
++            post { requestBackdropCapture() }
++        }
++    }
++
++    private fun String.toComposeColor(): Color {
++        return try {
++            Color(AndroidColor.parseColor(this))
++        } catch (_: Exception) {
++            Color.Unspecified
++        }
++    }
++
++    private class DetachReattachListener(
++        private val onAttachAfterDetachment: () -> Unit
++    ) : View.OnAttachStateChangeListener {
++        private var shouldRunOnAttach = false
++        private var detachGeneration = 0
++        private val handler = Handler(Looper.getMainLooper())
++
++        override fun onViewAttachedToWindow(v: View) {
++            detachGeneration += 1
++            if (shouldRunOnAttach) {
++                shouldRunOnAttach = false
++                onAttachAfterDetachment()
++            }
++        }
++
++        override fun onViewDetachedFromWindow(v: View) {
++            val generation = ++detachGeneration
++            handler.post {
++                if (detachGeneration == generation && !v.isAttachedToWindow) {
++                    shouldRunOnAttach = true
++                }
++            }
++        }
++    }
++}
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/LiquidToggleView.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/LiquidToggleView.kt
+new file mode 100644
+index 0000000..48605aa
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/LiquidToggleView.kt
+@@ -0,0 +1,262 @@
++package expo.modules.liquidglassnative
++
++import android.app.Activity
++import android.content.Context
++import android.content.ContextWrapper
++import android.graphics.Canvas
++import android.graphics.Color as AndroidColor
++import android.os.Handler
++import android.os.Looper
++import android.view.MotionEvent
++import android.view.View
++import androidx.compose.foundation.isSystemInDarkTheme
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.isSpecified
++import androidx.compose.ui.platform.ComposeView
++import androidx.compose.ui.platform.ViewCompositionStrategy
++import androidx.compose.ui.unit.dp
++import androidx.lifecycle.LifecycleOwner
++import androidx.lifecycle.setViewTreeLifecycleOwner
++import androidx.savedstate.SavedStateRegistryOwner
++import androidx.savedstate.setViewTreeSavedStateRegistryOwner
++import com.facebook.react.bridge.ReactContext
++import com.kyant.backdrop.backdrops.rememberCanvasBackdrop
++import expo.modules.kotlin.AppContext
++import expo.modules.kotlin.viewevent.EventDispatcher
++import expo.modules.kotlin.views.ExpoView
++import expo.modules.liquidglassnative.components.LiquidToggle
++
++class LiquidToggleView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
++    private val onValueChange by EventDispatcher<Map<String, Any>>()
++
++    private data class ToggleProps(
++        val value: Boolean = false,
++        val trackColor: Color = Color.Unspecified,
++        val trackOffColor: Color = Color.Unspecified,
++        val containerBackgroundColor: Color = Color.Unspecified,
++        val isDark: Boolean? = null,
++        val trackWidth: Float = 52f,
++        val trackHeight: Float = 32f,
++        val thumbWidth: Float = 28f,
++        val thumbHeight: Float = 28f,
++        val pressedScale: Float = 1.65f,
++        val disabled: Boolean = false
++    )
++
++    private var props by mutableStateOf(ToggleProps())
++
++    override val shouldUseAndroidLayout: Boolean = true
++
++    private val composeView = ComposeView(context).apply {
++        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
++        isClickable = true
++        isFocusable = false
++        setBackgroundColor(AndroidColor.TRANSPARENT)
++
++        // Mirror ExpoComposeView's proven strategy (ExpoComposeView.kt lines 229-253):
++        //
++        // Pin the composition to the Activity lifecycle so it survives
++        // react-native-screens detaching inactive screens on every switch.
++        // The strategy alone isn't enough: Compose's WrappedComposition also
++        // observes the view-tree lifecycle owner found at first attach — the
++        // screen fragment's, which RN-screens destroys per switch — and
++        // self-disposes on its ON_DESTROY, leaving a dead composition that
++        // never recreates. Overriding the owners on the ComposeView (nearest
++        // tag wins) points both at the Activity.
++        val activity = resolveActivity()
++        if (activity is LifecycleOwner && activity is SavedStateRegistryOwner) {
++            setViewTreeLifecycleOwner(activity)
++            setViewTreeSavedStateRegistryOwner(activity)
++            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(activity.lifecycle))
++            // The Activity-pinned strategy keeps the composition alive across screen
++            // transitions (fixing the toggle disappearing). However, Kyant backdrop's
++            // GraphicsLayer / RenderNode held in remember{} go stale after window detach.
++            // Force a fresh composition on real reattach so all GraphicsLayers are recreated.
++            // ComposeView.ensureCompositionCreated() auto-fires on the next onMeasure
++            // since shouldCreateCompositionOnAttachedToWindow stays true after setContent.
++            addOnAttachStateChangeListener(DetachReattachListener { disposeComposition() })
++        } else {
++            // Fallback: dispose on Fragment lifecycle destroy + force fresh composition
++            // after real detach→reattach (not React's same-loop reparenting).
++            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
++            addOnAttachStateChangeListener(DetachReattachListener { disposeComposition() })
++        }
++
++        setContent {
++            val isLightTheme = !(props.isDark ?: isSystemInDarkTheme())
++            val defaultBg = if (isLightTheme) Color.White else Color(0xFF1E1E1E)
++            val bg = if (props.containerBackgroundColor.isSpecified && props.containerBackgroundColor != Color.Transparent) {
++                props.containerBackgroundColor
++            } else {
++                defaultBg
++            }
++
++            Box(
++                modifier = Modifier.fillMaxSize(),
++                contentAlignment = Alignment.Center
++            ) {
++                LiquidToggle(
++                    selected = { props.value },
++                    onSelect = { newValue ->
++                        if (!props.disabled) {
++                            onValueChange(mapOf("value" to newValue))
++                        }
++                    },
++                    backdrop = rememberCanvasBackdrop { drawRect(bg) },
++                    isDark = props.isDark,
++                    accentColor = props.trackColor,
++                    trackOffColor = props.trackOffColor,
++                    trackWidth = props.trackWidth.dp,
++                    trackHeight = props.trackHeight.dp,
++                    thumbWidth = props.thumbWidth.dp,
++                    thumbHeight = props.thumbHeight.dp,
++                    pressedScale = props.pressedScale,
++                    disabled = props.disabled
++                )
++            }
++        }
++    }
++
++    init {
++        clipChildren = false
++        clipToPadding = false
++        setBackgroundColor(AndroidColor.TRANSPARENT)
++        // Restore layout after real detach→reattach (mirrors ExpoComposeView init block)
++        addOnAttachStateChangeListener(DetachReattachListener { requestLayout() })
++        addView(composeView)
++    }
++
++    // Kyant backdrop uses RuntimeShader which requires hardware-accelerated Canvas.
++    // react-native-screens calls buildDrawingCache (software Canvas) during push
++    // transitions → crash. Skip drawing on software Canvas to prevent this.
++    override fun dispatchDraw(canvas: Canvas) {
++        if (canvas.isHardwareAccelerated) {
++            super.dispatchDraw(canvas)
++        }
++    }
++
++    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
++        when (ev.actionMasked) {
++            MotionEvent.ACTION_DOWN -> {
++                parent?.requestDisallowInterceptTouchEvent(true)
++            }
++            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                parent?.requestDisallowInterceptTouchEvent(false)
++            }
++        }
++        return super.dispatchTouchEvent(ev)
++    }
++
++    // ExpoComposeView.onMeasure: guard against measuring before window attach
++    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        if (!isAttachedToWindow) {
++            setMeasuredDimension(
++                MeasureSpec.getSize(widthMeasureSpec),
++                MeasureSpec.getSize(heightMeasureSpec)
++            )
++            return
++        }
++        val width = MeasureSpec.getSize(widthMeasureSpec)
++        val height = MeasureSpec.getSize(heightMeasureSpec)
++        setMeasuredDimension(width, height)
++        composeView.measure(
++            MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
++            MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
++        )
++    }
++
++    // ExpoComposeView.onLayout: guard + sticky child layout
++    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
++        if (!isAttachedToWindow) return
++        super.onLayout(changed, left, top, right, bottom)
++        composeView.layout(0, 0, right - left, bottom - top)
++    }
++
++    private fun resolveActivity(): Activity? {
++        return appContext.currentActivity
++            ?: (appContext.reactContext as? ReactContext)?.currentActivity
++            ?: findActivity(context)
++    }
++
++    private fun findActivity(ctx: Context): Activity? {
++        var current: Context? = ctx
++        while (current is ContextWrapper) {
++            if (current is Activity) return current
++            current = current.baseContext
++        }
++        return null
++    }
++
++    fun updateProps(
++        value: Boolean? = null,
++        trackColor: String? = null,
++        trackOffColor: String? = null,
++        containerBackgroundColor: String? = null,
++        isDark: Boolean? = null,
++        trackWidth: Float? = null,
++        trackHeight: Float? = null,
++        thumbWidth: Float? = null,
++        thumbHeight: Float? = null,
++        pressedScale: Float? = null,
++        disabled: Boolean? = null
++    ) {
++        props = props.copy(
++            value = value ?: props.value,
++            trackColor = trackColor?.toComposeColor() ?: props.trackColor,
++            trackOffColor = trackOffColor?.toComposeColor() ?: props.trackOffColor,
++            containerBackgroundColor = containerBackgroundColor?.toComposeColor() ?: props.containerBackgroundColor,
++            isDark = isDark ?: props.isDark,
++            trackWidth = trackWidth ?: props.trackWidth,
++            trackHeight = trackHeight ?: props.trackHeight,
++            thumbWidth = thumbWidth ?: props.thumbWidth,
++            thumbHeight = thumbHeight ?: props.thumbHeight,
++            pressedScale = pressedScale ?: props.pressedScale,
++            disabled = disabled ?: props.disabled
++        )
++    }
++
++    private fun String.toComposeColor(): Color {
++        return try {
++            Color(AndroidColor.parseColor(this))
++        } catch (_: Exception) {
++            Color.Unspecified
++        }
++    }
++
++    /**
++     * Mirrors expo-modules-core's internal OnAttachAfterDetachmentListener.
++     * Runs a callback only when a view is attached after staying truly detached
++     * through one main-loop turn (ignores React Native's synchronous reparenting).
++     */
++    private class DetachReattachListener(
++        private val onAttachAfterDetachment: () -> Unit
++    ) : View.OnAttachStateChangeListener {
++        private var shouldRunOnAttach = false
++        private var detachGeneration = 0
++        private val handler = Handler(Looper.getMainLooper())
++
++        override fun onViewAttachedToWindow(v: View) {
++            detachGeneration += 1
++            if (shouldRunOnAttach) {
++                shouldRunOnAttach = false
++                onAttachAfterDetachment()
++            }
++        }
++
++        override fun onViewDetachedFromWindow(v: View) {
++            val generation = ++detachGeneration
++            handler.post {
++                if (detachGeneration == generation && !v.isAttachedToWindow) {
++                    shouldRunOnAttach = true
++                }
++            }
++        }
++    }
++}
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidBottomTab.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidBottomTab.kt
+index bd7d100..b4cf399 100644
+--- a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidBottomTab.kt
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidBottomTab.kt
+@@ -1,6 +1,5 @@
+ package expo.modules.liquidglassnative.components
+ 
+-import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.ColumnScope
+@@ -10,15 +9,13 @@ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.staticCompositionLocalOf
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+-import androidx.compose.ui.draw.clip
+ import androidx.compose.ui.graphics.graphicsLayer
+-import androidx.compose.ui.semantics.Role
+ import androidx.compose.ui.unit.dp
+-import com.kyant.capsule.ContinuousCapsule
+ 
+ internal val LocalLiquidBottomTabScale =
+     staticCompositionLocalOf { { 1f } }
+ 
++// ponytail: onClick kept for call-site compat but touch is handled by LiquidBottomTabs overlay
+ @Composable
+ fun RowScope.LiquidBottomTab(
+     onClick: () -> Unit,
+@@ -28,13 +25,6 @@ fun RowScope.LiquidBottomTab(
+     val scale = LocalLiquidBottomTabScale.current
+     Column(
+         modifier
+-            .clip(ContinuousCapsule)
+-            .clickable(
+-                interactionSource = null,
+-                indication = null,
+-                role = Role.Tab,
+-                onClick = onClick
+-            )
+             .fillMaxHeight()
+             .weight(1f)
+             .graphicsLayer {
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidBottomTabs.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidBottomTabs.kt
+index 035bedc..f3d9178 100644
+--- a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidBottomTabs.kt
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidBottomTabs.kt
+@@ -3,6 +3,10 @@ package expo.modules.liquidglassnative.components
+ import androidx.compose.animation.core.Animatable
+ import androidx.compose.animation.core.EaseOut
+ import androidx.compose.animation.core.spring
++import androidx.compose.foundation.background
++import androidx.compose.foundation.border
++import androidx.compose.foundation.gestures.awaitEachGesture
++import androidx.compose.foundation.gestures.awaitFirstDown
+ import androidx.compose.foundation.isSystemInDarkTheme
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.BoxWithConstraints
+@@ -13,14 +17,13 @@ import androidx.compose.foundation.layout.height
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.CompositionLocalProvider
++import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.derivedStateOf
+ import androidx.compose.runtime.getValue
+-import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.remember
+ import androidx.compose.runtime.rememberCoroutineScope
+ import androidx.compose.runtime.setValue
+-import androidx.compose.runtime.snapshotFlow
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.draw.alpha
+@@ -32,12 +35,17 @@ import androidx.compose.ui.graphics.ColorFilter
+ import androidx.compose.ui.graphics.drawscope.translate
+ import androidx.compose.ui.graphics.CompositingStrategy
+ import androidx.compose.ui.graphics.graphicsLayer
++import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
++import androidx.compose.ui.input.pointer.pointerInput
++import expo.modules.liquidglassnative.utils.GlassTabGesture
+ import androidx.compose.ui.platform.LocalDensity
+ import androidx.compose.ui.platform.LocalLayoutDirection
+ import androidx.compose.ui.semantics.clearAndSetSemantics
+ import androidx.compose.ui.unit.LayoutDirection
+ import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.DpOffset
+ import androidx.compose.ui.util.fastCoerceIn
++import androidx.compose.ui.util.fastFirstOrNull
+ import androidx.compose.ui.util.fastRoundToInt
+ import androidx.compose.ui.util.lerp
+ import com.kyant.backdrop.Backdrop
+@@ -54,8 +62,6 @@ import com.kyant.backdrop.highlight.Highlight
+ import com.kyant.backdrop.shadow.InnerShadow
+ import com.kyant.backdrop.shadow.Shadow
+ import com.kyant.capsule.ContinuousCapsule
+-import kotlinx.coroutines.flow.collectLatest
+-import kotlinx.coroutines.flow.drop
+ import kotlinx.coroutines.launch
+ import kotlin.math.abs
+ import kotlin.math.sign
+@@ -66,18 +72,41 @@ fun LiquidBottomTabs(
+     onTabSelected: (index: Int) -> Unit,
+     backdrop: Backdrop,
+     tabsCount: Int,
++    isDark: Boolean = isSystemInDarkTheme(),
++    liquidGlassEnabled: Boolean = true,
++    activeTabColor: String? = null,
++    blurRadiusDp: Float = 1.5f,
+     modifier: Modifier = Modifier,
++    activeContent: (@Composable RowScope.() -> Unit)? = null,
+     content: @Composable RowScope.() -> Unit
+ ) {
+-    val isLightTheme = !isSystemInDarkTheme()
+-    val accentColor =
+-        if (isLightTheme) Color(0xFF0088FF)
+-        else Color(0xFF0091FF)
++    val isLightTheme = !isDark
++    // On Android < 12 (API < 31), RenderEffect blur is not supported. Auto-fallback to solid bar.
++    val isHardwareBlurSupported = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
++    val isGlassActive = liquidGlassEnabled && isHardwareBlurSupported
++
++    val parsedActiveColor = remember(activeTabColor) {
++        activeTabColor?.let {
++            try {
++                Color(android.graphics.Color.parseColor(it))
++            } catch (_: Exception) {
++                null
++            }
++        }
++    }
++    val defaultAccentColor =
++        if (isLightTheme) Color(0xFFE65100)
++        else Color(0xFFE65100)
++    val accentColor = parsedActiveColor ?: defaultAccentColor
++    // ponytail: opacity higher than Kyant original (0.4f) because canvas capture
++    // may not fully capture RN Fabric content. Upgrade: use PixelCopy with SurfaceControl API.
+     val containerColor =
+         if (isLightTheme) Color(0xFFFAFAFA).copy(0.4f)
+         else Color(0xFF121212).copy(0.4f)
+ 
+     val tabsBackdrop = rememberLayerBackdrop()
++    val solidBarBackdrop = rememberLayerBackdrop()
++    val effectiveBackdrop = if (isGlassActive) backdrop else solidBarBackdrop
+ 
+     BoxWithConstraints(
+         modifier,
+@@ -87,6 +116,8 @@ fun LiquidBottomTabs(
+         val tabWidth = with(density) {
+             (constraints.maxWidth.toFloat() - 8f.dp.toPx()) / tabsCount
+         }
++        // Horizontal padding in px for pill area (matches padding(horizontal = 4.dp))
++        val horizontalPaddingPx = with(density) { 4f.dp.toPx() }
+ 
+         val offsetAnimation = remember { Animatable(0f) }
+         val panelOffset by remember(density) {
+@@ -100,9 +131,6 @@ fun LiquidBottomTabs(
+ 
+         val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
+         val animationScope = rememberCoroutineScope()
+-        var currentIndex by remember(selectedTabIndex) {
+-            mutableIntStateOf(selectedTabIndex())
+-        }
+         val dampedDragAnimation = remember(animationScope) {
+             DampedDragAnimation(
+                 animationScope = animationScope,
+@@ -110,12 +138,12 @@ fun LiquidBottomTabs(
+                 valueRange = 0f..(tabsCount - 1).toFloat(),
+                 visibilityThreshold = 0.001f,
+                 initialScale = 1f,
+-                pressedScale = 78f / 56f,
++                pressedScale = 67f / 48f,
+                 onDragStarted = {},
+                 onDragStopped = {
+                     val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+-                    currentIndex = targetIndex
+                     animateToValue(targetIndex.toFloat())
++                    onTabSelected(targetIndex)
+                     animationScope.launch {
+                         offsetAnimation.animateTo(
+                             0f,
+@@ -134,21 +162,14 @@ fun LiquidBottomTabs(
+                 }
+             )
+         }
+-        LaunchedEffect(selectedTabIndex) {
+-            snapshotFlow { selectedTabIndex() }
+-                .collectLatest { index ->
+-                    if (currentIndex != index) {
+-                        currentIndex = index
+-                        dampedDragAnimation.animateToValue(index.toFloat())
+-                    }
+-                }
+-        }
+-        LaunchedEffect(dampedDragAnimation) {
+-            snapshotFlow { currentIndex }
+-                .drop(1)
+-                .collectLatest { index ->
+-                    onTabSelected(index)
+-                }
++
++        var submittedTabIndex by remember { mutableIntStateOf(selectedTabIndex()) }
++        val targetTabIndex = selectedTabIndex()
++        LaunchedEffect(targetTabIndex) {
++            if (submittedTabIndex != targetTabIndex) {
++                submittedTabIndex = targetTabIndex
++                dampedDragAnimation.animateToValue(targetTabIndex.toFloat())
++            }
+         }
+ 
+         val interactiveHighlight = remember(animationScope) {
+@@ -156,45 +177,97 @@ fun LiquidBottomTabs(
+                 animationScope = animationScope,
+                 position = { size, offset ->
+                     Offset(
+-                        if (isLtr) (dampedDragAnimation.value + 0.5f) * tabWidth + panelOffset
+-                        else size.width - (dampedDragAnimation.value + 0.5f) * tabWidth + panelOffset,
++                        if (offset != Offset.Zero) {
++                            offset.x + panelOffset
++                        } else {
++                            if (isLtr) (dampedDragAnimation.value + 0.5f) * tabWidth + panelOffset
++                            else size.width - (dampedDragAnimation.value + 0.5f) * tabWidth + panelOffset
++                        },
+                         size.height / 2f
+                     )
+                 }
+             )
+         }
+ 
+-        // 1. 탭바 배경 레이어 (항상 그려짐, 지워지지 않음)
+-        Box(
+-            Modifier
+-                .graphicsLayer {
+-                    translationX = panelOffset
+-                }
+-                .drawBackdrop(
+-                    backdrop = backdrop,
+-                    shape = { ContinuousCapsule },
+-                    effects = {
+-                        vibrancy()
+-                        blur(8f.dp.toPx())
+-                        lens(24f.dp.toPx(), 24f.dp.toPx())
+-                    },
+-                    onDrawSurface = { drawRect(containerColor) }
+-                )
+-                .then(interactiveHighlight.modifier)
+-                .height(64f.dp)
+-                .fillMaxWidth()
+-                .padding(4f.dp)
+-        )
++        // 1. Tab bar background layer
++        if (isGlassActive) {
++            Box(
++                Modifier
++                    .graphicsLayer {
++                        translationX = panelOffset
++                    }
++                    .drawBackdrop(
++                        backdrop = backdrop,
++                        shape = { ContinuousCapsule },
++                        effects = {
++                            vibrancy()
++                            blur(blurRadiusDp.dp.toPx())
++                            // Scale the edge width and displacement together; the shader's
++                            // normalized falloff reaches zero 14dp inside the bar.
++                            lens(
++                                refractionHeight = 14f.dp.toPx(),
++                                refractionAmount = 14f.dp.toPx()
++                            )
++                        },
++                        highlight = { Highlight.Default },
++                        shadow = {
++                            Shadow(
++                                radius = 16f.dp,
++                                offset = DpOffset(0f.dp, 8f.dp),
++                                color = if (isLightTheme) Color.Black.copy(alpha = 0.1f) else Color.Black.copy(alpha = 0.35f)
++                            )
++                        },
++                        layerBlock = {
++                            val progress = dampedDragAnimation.pressProgress
++                            val scale = lerp(1f, 1f + 16f.dp.toPx() / size.width, progress)
++                            scaleX = scale
++                            scaleY = scale
++                        },
++                        onDrawSurface = { drawRect(containerColor) }
++                    )
++                    .then(interactiveHighlight.modifier)
++                    .height(56f.dp)
++                    .fillMaxWidth()
++                    .padding(4f.dp)
++            )
++        } else {
++            // Solid color bar (no screen capture needed from RN, 100% GPU inside Compose)
++            val solidContainerColor = if (isLightTheme) Color(0xFFFFFFFF) else Color(0xFF1E1E1E)
++            val borderColor = if (isLightTheme) Color(0x1A000000) else Color(0x30FFFFFF)
++            Box(
++                Modifier
++                    .graphicsLayer {
++                        translationX = panelOffset
++                        val progress = dampedDragAnimation.pressProgress
++                        val scale = lerp(1f, 1f + 16f.dp.toPx() / size.width, progress)
++                        scaleX = scale
++                        scaleY = scale
++                        shadowElevation = 16f
++                        shape = ContinuousCapsule
++                        clip = false
++                    }
++                    .layerBackdrop(solidBarBackdrop)
++                    .background(solidContainerColor, ContinuousCapsule)
++                    .border(0.5.dp, borderColor, ContinuousCapsule)
++                    .then(interactiveHighlight.modifier)
++                    .height(56f.dp)
++                    .fillMaxWidth()
++                    .padding(4f.dp)
++            )
++        }
+ 
+-        // 2. 아이콘 레이어 (렌즈 위치만 투명하게 구멍 뚫음)
++        // 2. Icon layer with lens punch-out
+         Row(
+             Modifier
+                 .graphicsLayer {
+                     translationX = panelOffset
+-                    // BlendMode.Clear가 배경(탭바)까지 뚫지 않고, 이 레이어(아이콘)만 뚫도록 Offscreen 처리
+                     compositingStrategy = CompositingStrategy.Offscreen
++                    val progress = dampedDragAnimation.pressProgress
++                    val scale = lerp(1f, 1f + 16f.dp.toPx() / size.width, progress)
++                    scaleX = scale
++                    scaleY = scale
+                 }
+-                .height(64f.dp)
++                .height(56f.dp)
+                 .fillMaxWidth()
+                 .padding(4f.dp)
+                 .drawWithContent {
+@@ -206,7 +279,6 @@ fun LiquidBottomTabs(
+                         size.width - (dampedDragAnimation.value + 1f) * tabWidth
+                     }
+                     
+-                    // 렌즈 위치만큼 아이콘 레이어를 투명하게 지움 -> 뒤의 탭바 배경이 보임
+                     var scaleX = dampedDragAnimation.scaleX
+                     var scaleY = dampedDragAnimation.scaleY
+                     val velocity = dampedDragAnimation.velocity / 10f
+@@ -250,6 +322,7 @@ fun LiquidBottomTabs(
+             content = content
+         )
+ 
++        // 3. Active tinted icon inside the lens
+         CompositionLocalProvider(
+             LocalLiquidBottomTabScale provides {
+                 lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
+@@ -264,33 +337,44 @@ fun LiquidBottomTabs(
+                         translationX = panelOffset
+                     }
+                     .drawBackdrop(
+-                        backdrop = backdrop,
++                        backdrop = effectiveBackdrop,
+                         shape = { ContinuousCapsule },
+                         effects = {
+                             val progress = dampedDragAnimation.pressProgress
+                             vibrancy()
+-                            blur(8f.dp.toPx())
++                            if (isGlassActive) {
++                                blur(1.5f.dp.toPx())
++                            }
+                             lens(
+-                                24f.dp.toPx() * progress,
+-                                24f.dp.toPx() * progress
++                                20f.dp.toPx() * progress,
++                                20f.dp.toPx() * progress
+                             )
+                         },
+                         highlight = {
+                             val progress = dampedDragAnimation.pressProgress
+                             Highlight.Default.copy(alpha = progress)
+                         },
+-                        onDrawSurface = { drawRect(containerColor) }
++                        shadow = null,
++                        onDrawSurface = {
++                            if (isGlassActive) {
++                                drawRect(containerColor)
++                            } else {
++                                val solidContainerColor = if (isLightTheme) Color(0xFFFFFFFF) else Color(0xFF1E1E1E)
++                                drawRect(solidContainerColor)
++                            }
++                        }
+                     )
+                     .then(interactiveHighlight.modifier)
+-                    .height(56f.dp)
++                    .height(48f.dp)
+                     .fillMaxWidth()
+                     .padding(horizontal = 4f.dp)
+                     .graphicsLayer(colorFilter = ColorFilter.tint(accentColor)),
+                 verticalAlignment = Alignment.CenterVertically,
+-                content = content
++                content = activeContent ?: content
+             )
+         }
+ 
++        // 4. THE LIQUID GLASS PILL 
+         Box(
+             Modifier
+                 .padding(horizontal = 4f.dp)
+@@ -299,33 +383,45 @@ fun LiquidBottomTabs(
+                         if (isLtr) dampedDragAnimation.value * tabWidth + panelOffset
+                         else size.width - (dampedDragAnimation.value + 1f) * tabWidth + panelOffset
+                 }
+-                .then(interactiveHighlight.gestureModifier)
+-                .then(dampedDragAnimation.modifier)
+                 .drawBackdrop(
+-                    backdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop),
++                    backdrop = rememberCombinedBackdrop(effectiveBackdrop, tabsBackdrop),
+                     shape = { ContinuousCapsule },
+                     effects = {
+                         val progress = dampedDragAnimation.pressProgress
++                        val baseLens = if (isGlassActive) 0f else 5f.dp.toPx()
+                         lens(
+-                            10f.dp.toPx() * progress,
+-                            14f.dp.toPx() * progress,
++                            baseLens + 8.5f.dp.toPx() * progress,
++                            baseLens + 12f.dp.toPx() * progress,
+                             chromaticAberration = true
+                         )
+                     },
+                     highlight = {
+                         val progress = dampedDragAnimation.pressProgress
+-                        Highlight.Default.copy(alpha = progress)
++                        val baseHighlight = if (isGlassActive) 0f else 0.5f
++                        Highlight.Default.copy(alpha = (baseHighlight + (1f - baseHighlight) * progress).coerceIn(0f, 1f))
+                     },
+                     shadow = {
+-                        val progress = dampedDragAnimation.pressProgress
+-                        Shadow(alpha = progress)
++                        if (isGlassActive) {
++                            val progress = dampedDragAnimation.pressProgress
++                            Shadow(
++                                radius = 16f.dp,
++                                color = if (isLightTheme) Color.Black.copy(alpha = 0.1f) else Color.Black.copy(alpha = 0.2f),
++                                alpha = progress
++                            )
++                        } else {
++                            Shadow(alpha = 0f)
++                        }
+                     },
+                     innerShadow = {
+-                        val progress = dampedDragAnimation.pressProgress
+-                        InnerShadow(
+-                            radius = 8f.dp * progress,
+-                            alpha = progress
+-                        )
++                        if (isGlassActive) {
++                            val progress = dampedDragAnimation.pressProgress
++                            InnerShadow(
++                                radius = 4f.dp + 4f.dp * progress,
++                                alpha = progress
++                            )
++                        } else {
++                            InnerShadow(alpha = 0f)
++                        }
+                     },
+                     layerBlock = {
+                         scaleX = dampedDragAnimation.scaleX
+@@ -336,16 +432,104 @@ fun LiquidBottomTabs(
+                     },
+                     onDrawSurface = {
+                         val progress = dampedDragAnimation.pressProgress
+-                        drawRect(
+-                            if (isLightTheme) Color.Black.copy(0.1f)
+-                            else Color.White.copy(0.1f),
+-                            alpha = 1f - progress
+-                        )
+-                        drawRect(Color.Black.copy(alpha = 0.03f * progress))
++                        if (isGlassActive) {
++                            drawRect(
++                                if (isLightTheme) Color.Black.copy(0.1f)
++                                else Color.White.copy(0.1f),
++                                alpha = 1f - progress
++                            )
++                            drawRect(Color.Black.copy(alpha = 0.03f * progress))
++                        } else {
++                            // On solid bar: translucent liquid glass reflection with glossy sheen
++                            drawRect(
++                                if (isLightTheme) Color.Black.copy(alpha = 0.06f)
++                                else Color.White.copy(alpha = 0.14f),
++                                alpha = 1f - progress
++                            )
++                            drawRect(
++                                if (isLightTheme) Color.Black.copy(alpha = 0.03f * progress)
++                                else Color.White.copy(alpha = 0.06f * progress)
++                            )
++                        }
+                     }
+                 )
+-                .height(56f.dp)
++                .height(48f.dp)
+                 .fillMaxWidth(1f / tabsCount)
+         )
++
++        // Touch overlay: captures touch anywhere on the tab bar,
++        // moves pill to finger position continuously, switches tab only on release
++        Box(
++            Modifier
++                .matchParentSize()
++                .pointerInput(tabWidth, isLtr, tabsCount) {
++                    awaitEachGesture {
++                        // Wait for initial touch
++                        val down = awaitFirstDown(requireUnconsumed = false)
++
++                        // Convert touch X to fractional tab value (continuous, not snapped)
++                        fun xToTabValue(x: Float): Float {
++                            val clampedX = (x - horizontalPaddingPx)
++                                .coerceIn(0f, tabWidth * tabsCount)
++                            val raw = if (isLtr) {
++                                clampedX / tabWidth - 0.5f
++                            } else {
++                                (tabWidth * tabsCount - clampedX) / tabWidth - 0.5f
++                            }
++                            return raw.fastCoerceIn(0f, (tabsCount - 1).toFloat())
++                        }
++
++                        down.consume()
++                        val gesture = GlassTabGesture(down.position.x, down.position.y, viewConfiguration.touchSlop)
++                        // Follow a touch anywhere immediately, with position-only
++                        // spring travel. Only subsequent finger movement creates velocity.
++                        dampedDragAnimation.beginPointer(xToTabValue(down.position.x), down.uptimeMillis)
++                        interactiveHighlight.onDragStart(down.position)
++
++                        // Track finger movement
++                        val pointerId = down.id
++                        var committed = false
++                        try {
++                            while (true) {
++                                val event = awaitPointerEvent()
++                                if (event.changes.count { it.pressed } > 1) break
++                                val change = event.changes
++                                    .fastFirstOrNull { it.id == pointerId }
++                                    ?: break
++
++                                if (change.changedToUpIgnoreConsumed()) {
++                                    // Finger released: snap to nearest tab and switch
++                                    val finalValue = xToTabValue(change.position.x)
++                                    val targetIndex = finalValue
++                                        .fastRoundToInt()
++                                        .fastCoerceIn(0, tabsCount - 1)
++                                    submittedTabIndex = targetIndex
++                                    dampedDragAnimation.endPointer(targetIndex.toFloat())
++                                    committed = true
++                                    onTabSelected(targetIndex)
++                                    break
++                                }
++
++                                if (!change.pressed) break
++                                if (gesture.move(change.position.x, change.position.y)) {
++                                    dampedDragAnimation.movePointer(xToTabValue(change.position.x), change.uptimeMillis)
++                                    interactiveHighlight.onDrag(change.position)
++                                }
++                                change.consume()
++                            }
++                        } finally {
++                            // Cancellation (window lost, host replaced, second pointer)
++                            // returns the lens to the native selection without navigation.
++                            // Every DOWN owns a held press, including a stationary
++                            // hold. Cancel returns it without clicking a native tab.
++                            if (!committed) {
++                                submittedTabIndex = selectedTabIndex()
++                                dampedDragAnimation.endPointer(submittedTabIndex.toFloat())
++                            }
++                            interactiveHighlight.onDragEnd()
++                        }
++                    }
++                }
++        )
+     }
+ }
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidButton.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidButton.kt
+index e208b61..18c6d89 100644
+--- a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidButton.kt
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidButton.kt
+@@ -1,6 +1,8 @@
+ package expo.modules.liquidglassnative.components
+ 
+ import androidx.compose.foundation.LocalIndication
++import androidx.compose.foundation.background
++import androidx.compose.foundation.border
+ import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Row
+@@ -12,8 +14,11 @@ import androidx.compose.runtime.remember
+ import androidx.compose.runtime.rememberCoroutineScope
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
+ import androidx.compose.ui.graphics.BlendMode
++import androidx.compose.ui.graphics.Brush
+ import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.graphicsLayer
+ import androidx.compose.ui.graphics.isSpecified
+ import androidx.compose.ui.platform.LocalDensity
+ import androidx.compose.ui.semantics.Role
+@@ -36,14 +41,19 @@ import kotlin.math.tanh
+ @Composable
+ fun LiquidButton(
+     onClick: () -> Unit,
+-    backdrop: Backdrop,
++    backdrop: Backdrop? = null,
+     modifier: Modifier = Modifier,
+     isInteractive: Boolean = true,
+     tint: Color = Color.Unspecified,
+     surfaceColor: Color = Color.Unspecified,
++    surfaceBrush: Brush? = null,
++    borderColor: Color = Color.Unspecified,
++    borderBrush: Brush? = null,
++    borderWidth: androidx.compose.ui.unit.Dp = 1.dp,
+     blurRadius: Float = Float.NaN,
+     lensX: Float = Float.NaN,
+     lensY: Float = Float.NaN,
++    buttonHeight: androidx.compose.ui.unit.Dp = 56.dp,
+     content: @Composable RowScope.() -> Unit
+ ) {
+     val density = LocalDensity.current
+@@ -59,52 +69,119 @@ fun LiquidButton(
+         )
+     }
+ 
+-    Row(
++    val baseModifier = if (backdrop != null) {
++        modifier.drawBackdrop(
++            backdrop = backdrop,
++            shape = { ContinuousCapsule },
++            effects = {
++                vibrancy()
++                blur(actualBlurRadius)
++                lens(actualLensX, actualLensY)
++            },
++            layerBlock = if (isInteractive) {
++                {
++                    val width = size.width
++                    val height = size.height
++
++                    val progress = interactiveHighlight.pressProgress
++                    val scale = lerp(1f, 1f + 12f.dp.toPx() / size.height, progress)
++
++                    val maxOffset = size.minDimension
++                    val initialDerivative = 0.05f
++                    val offset = interactiveHighlight.offset
++                    translationX = maxOffset * tanh(initialDerivative * offset.x / maxOffset)
++                    translationY = maxOffset * tanh(initialDerivative * offset.y / maxOffset)
++
++                    val maxDragScale = 4f.dp.toPx() / size.height
++                    val offsetAngle = atan2(offset.y, offset.x)
++                    scaleX =
++                        scale +
++                                maxDragScale * (abs(cos(offsetAngle) * offset.x / size.maxDimension)).fastCoerceAtMost(1f) *
++                                (width / height).fastCoerceAtMost(1f)
++                    scaleY =
++                        scale +
++                                maxDragScale * (abs(sin(offsetAngle) * offset.y / size.maxDimension)).fastCoerceAtMost(1f) *
++                                (height / width).fastCoerceAtMost(1f)
++                }
++            } else {
++                null
++            },
++            onDrawSurface = {
++                if (tint.isSpecified) {
++                    drawRect(tint, blendMode = BlendMode.Hue)
++                    drawRect(tint.copy(alpha = 0.75f))
++                }
++                if (surfaceBrush != null) {
++                    drawRect(surfaceBrush)
++                } else if (surfaceColor.isSpecified) {
++                    drawRect(surfaceColor)
++                }
++            }
++        )
++    } else {
+         modifier
+-            .drawBackdrop(
+-                backdrop = backdrop,
+-                shape = { ContinuousCapsule },
+-                effects = {
+-                    vibrancy()
+-                    blur(actualBlurRadius)
+-                    lens(actualLensX, actualLensY)
+-                },
+-                layerBlock = if (isInteractive) {
+-                    {
+-                        val width = size.width
+-                        val height = size.height
++            .graphicsLayer {
++                if (isInteractive) {
++                    val width = size.width
++                    val height = size.height
+ 
+-                        val progress = interactiveHighlight.pressProgress
+-                        val scale = lerp(1f, 1f + 4f.dp.toPx() / size.height, progress)
++                    val progress = interactiveHighlight.pressProgress
++                    val scale = lerp(1f, 1f + 8f.dp.toPx() / size.height, progress)
+ 
+-                        val maxOffset = size.minDimension
+-                        val initialDerivative = 0.05f
+-                        val offset = interactiveHighlight.offset
+-                        translationX = maxOffset * tanh(initialDerivative * offset.x / maxOffset)
+-                        translationY = maxOffset * tanh(initialDerivative * offset.y / maxOffset)
++                    val maxOffset = size.minDimension
++                    val initialDerivative = 0.05f
++                    val offset = interactiveHighlight.offset
++                    translationX = maxOffset * tanh(initialDerivative * offset.x / maxOffset)
++                    translationY = maxOffset * tanh(initialDerivative * offset.y / maxOffset)
+ 
+-                        val maxDragScale = 4f.dp.toPx() / size.height
+-                        val offsetAngle = atan2(offset.y, offset.x)
+-                        scaleX =
+-                            scale +
+-                                    maxDragScale * abs(cos(offsetAngle) * offset.x / size.maxDimension) *
+-                                    (width / height).fastCoerceAtMost(1f)
+-                        scaleY =
+-                            scale +
+-                                    maxDragScale * abs(sin(offsetAngle) * offset.y / size.maxDimension) *
+-                                    (height / width).fastCoerceAtMost(1f)
+-                    }
++                    val maxDragScale = 4f.dp.toPx() / size.height
++                    val offsetAngle = atan2(offset.y, offset.x)
++                    scaleX =
++                        scale +
++                                maxDragScale * (abs(cos(offsetAngle) * offset.x / size.maxDimension)).fastCoerceAtMost(1f) *
++                                (width / height).fastCoerceAtMost(1f)
++                    scaleY =
++                        scale +
++                                maxDragScale * (abs(sin(offsetAngle) * offset.y / size.maxDimension)).fastCoerceAtMost(1f) *
++                                (height / width).fastCoerceAtMost(1f)
++                }
++            }
++            .then(
++                if (surfaceBrush != null) {
++                    Modifier.background(surfaceBrush, ContinuousCapsule)
++                } else if (surfaceColor.isSpecified) {
++                    Modifier.background(surfaceColor, ContinuousCapsule)
++                } else if (tint.isSpecified) {
++                    Modifier.background(tint, ContinuousCapsule)
+                 } else {
+-                    null
+-                },
+-                onDrawSurface = {
+-                    if (tint.isSpecified) {
+-                        drawRect(tint, blendMode = BlendMode.Hue)
+-                        drawRect(tint.copy(alpha = 0.75f))
+-                    }
+-                    if (surfaceColor.isSpecified) {
+-                        drawRect(surfaceColor)
++                    Modifier
++                }
++            )
++            .then(
++                if (borderBrush != null) {
++                    Modifier.border(borderWidth, borderBrush, ContinuousCapsule)
++                } else if (borderColor.isSpecified) {
++                    Modifier.border(borderWidth, borderColor, ContinuousCapsule)
++                } else {
++                    Modifier
++                }
++            )
++            .clip(ContinuousCapsule)
++    }
++
++    Row(
++        baseModifier
++            .then(
++                if (backdrop != null) {
++                    if (borderBrush != null) {
++                        Modifier.border(borderWidth, borderBrush, ContinuousCapsule)
++                    } else if (borderColor.isSpecified) {
++                        Modifier.border(borderWidth, borderColor, ContinuousCapsule)
++                    } else {
++                        Modifier
+                     }
++                } else {
++                    Modifier
+                 }
+             )
+             .clickable(
+@@ -122,7 +199,7 @@ fun LiquidButton(
+                     Modifier
+                 }
+             )
+-            .height(56f.dp)
++            .height(buttonHeight)
+             .padding(horizontal = 24f.dp),
+         horizontalArrangement = Arrangement.spacedBy(8f.dp, Alignment.CenterHorizontally),
+         verticalAlignment = Alignment.CenterVertically,
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidConfirmationModal.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidConfirmationModal.kt
+new file mode 100644
+index 0000000..91da694
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidConfirmationModal.kt
+@@ -0,0 +1,328 @@
++package expo.modules.liquidglassnative.components
++
++import androidx.compose.animation.core.Animatable
++import androidx.compose.animation.core.FastOutLinearInEasing
++import androidx.compose.animation.core.spring
++import androidx.compose.animation.core.tween
++import androidx.compose.foundation.background
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.interaction.MutableInteractionSource
++import androidx.compose.foundation.isSystemInDarkTheme
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.text.BasicText
++import androidx.compose.runtime.*
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.BlendMode
++import androidx.compose.ui.graphics.Brush
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.graphicsLayer
++import androidx.compose.ui.input.pointer.pointerInput
++import androidx.compose.ui.platform.LocalDensity
++import androidx.compose.ui.text.TextStyle
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.IntOffset
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import androidx.compose.ui.util.lerp
++import com.kyant.backdrop.Backdrop
++import com.kyant.backdrop.drawBackdrop
++import com.kyant.backdrop.effects.blur
++import com.kyant.backdrop.effects.colorControls
++import com.kyant.backdrop.effects.lens
++import com.kyant.backdrop.highlight.Highlight
++import com.kyant.capsule.ContinuousCapsule
++import expo.modules.liquidglassnative.utils.inspectDragGestures
++import kotlinx.coroutines.launch
++import kotlin.math.roundToInt
++
++@Composable
++fun LiquidConfirmationModal(
++    visible: Boolean,
++    onCancel: () -> Unit,
++    onConfirm: () -> Unit,
++    backdrop: Backdrop,
++    title: String = "Dialog Title",
++    message: String = "Bạn có chắc chắn muốn thực hiện thao tác này?",
++    confirmText: String = "Okay",
++    cancelText: String = "Cancel",
++    isDark: Boolean? = null,
++    position: String = "bottom"
++) {
++    val isBottom = position.lowercase() == "bottom"
++    val isLightTheme = !(isDark ?: isSystemInDarkTheme())
++    val contentColor = if (isLightTheme) Color.Black else Color.White
++    val accentColor = if (isLightTheme) Color(0xFF0088FF) else Color(0xFF0091FF)
++    val containerColor = if (isLightTheme) Color(0xFFFAFAFA).copy(alpha = 0.6f) else Color(0xFF121212).copy(alpha = 0.4f)
++    val dimColor = if (isLightTheme) Color(0xFF29293A).copy(alpha = 0.23f) else Color(0xFF121212).copy(alpha = 0.56f)
++
++    val density = LocalDensity.current
++    val animationScope = rememberCoroutineScope()
++
++    val animProgress = remember { Animatable(0f) }
++    val dragOffsetY = remember { Animatable(0f) }
++
++    LaunchedEffect(visible) {
++        if (visible) {
++            dragOffsetY.snapTo(0f)
++            animProgress.animateTo(
++                targetValue = 1f,
++                animationSpec = spring(
++                    dampingRatio = 0.76f,
++                    stiffness = 280f
++                )
++            )
++        } else {
++            animProgress.animateTo(
++                targetValue = 0f,
++                animationSpec = tween(durationMillis = 180, easing = FastOutLinearInEasing)
++            )
++        }
++    }
++
++    if (animProgress.value <= 0f && !visible) {
++        return
++    }
++
++    val currentDimAlpha = dimColor.alpha * animProgress.value
++
++    val dragModifier = if (isBottom) {
++        Modifier.pointerInput(Unit) {
++            inspectDragGestures(
++                onDragStart = { },
++                onDragEnd = {
++                    if (dragOffsetY.value > 120f) {
++                        onCancel()
++                    } else {
++                        animationScope.launch {
++                            dragOffsetY.animateTo(0f, spring(0.72f, 300f))
++                        }
++                    }
++                },
++                onDragCancel = {
++                    animationScope.launch {
++                        dragOffsetY.animateTo(0f, spring(0.72f, 300f))
++                    }
++                }
++            ) { _, dragAmount ->
++                if (dragAmount.y > 0 || dragOffsetY.value > 0f) {
++                    animationScope.launch {
++                        dragOffsetY.snapTo((dragOffsetY.value + dragAmount.y).coerceAtLeast(0f))
++                    }
++                }
++            }
++        }
++    } else {
++        Modifier
++    }
++
++    Box(
++        modifier = Modifier.fillMaxSize(),
++        contentAlignment = if (isBottom) Alignment.BottomCenter else Alignment.Center
++    ) {
++        // 1. Dim scrim overlay with click-to-dismiss
++        Box(
++            modifier = Modifier
++                .fillMaxSize()
++                .background(dimColor.copy(alpha = currentDimAlpha))
++                .clickable(
++                    interactionSource = remember { MutableInteractionSource() },
++                    indication = null,
++                    onClick = onCancel
++                )
++        )
++
++        // 2. Card: Bottom Sheet vs Center Dialog
++        val currentScale = if (isBottom) {
++            lerp(0.92f, 1f, animProgress.value)
++        } else {
++            lerp(0.85f, 1f, animProgress.value)
++        }
++        val currentAlpha = animProgress.value.coerceIn(0f, 1f)
++
++        val bottomOffsetPx = with(density) {
++            ((1f - animProgress.value) * 380.dp.toPx() + dragOffsetY.value)
++        }
++
++        Column(
++            modifier = Modifier
++                .fillMaxWidth()
++                .padding(
++                    horizontal = if (isBottom) 16.dp else 32.dp,
++                    vertical = if (isBottom) 24.dp else 0.dp
++                )
++                .then(
++                    if (isBottom) {
++                        Modifier.offset { IntOffset(x = 0, y = bottomOffsetPx.roundToInt()) }
++                    } else {
++                        Modifier
++                    }
++                )
++                .graphicsLayer {
++                    scaleX = currentScale
++                    scaleY = currentScale
++                    alpha = currentAlpha
++                }
++                .drawBackdrop(
++                    backdrop = backdrop,
++                    shape = { RoundedCornerShape(36.dp) },
++                    effects = {
++                        colorControls(
++                            brightness = if (isLightTheme) 0.2f else 0f,
++                            saturation = 1.5f
++                        )
++                        blur(if (isLightTheme) 16f.dp.toPx() else 8f.dp.toPx())
++                        lens(24f.dp.toPx(), 48f.dp.toPx())
++                    },
++                    highlight = { Highlight.Plain },
++                    onDrawSurface = { drawRect(containerColor) }
++                )
++                .clickable(
++                    interactionSource = remember { MutableInteractionSource() },
++                    indication = null
++                ) { /* Consume click inside card */ }
++                .then(dragModifier),
++            horizontalAlignment = Alignment.CenterHorizontally
++        ) {
++            // Drag handle for bottom sheet
++            if (isBottom) {
++                Spacer(modifier = Modifier.height(12.dp))
++                Box(
++                    modifier = Modifier
++                        .width(36.dp)
++                        .height(4.dp)
++                        .background(
++                            color = if (isLightTheme) Color(0x33000000) else Color(0x4DFFFFFF),
++                            shape = ContinuousCapsule
++                        )
++                )
++                Spacer(modifier = Modifier.height(8.dp))
++            }
++
++            // Title
++            BasicText(
++                text = title,
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .padding(
++                        start = 28.dp,
++                        end = 28.dp,
++                        top = if (isBottom) 12.dp else 24.dp,
++                        bottom = 12.dp
++                    ),
++                style = TextStyle(
++                    color = contentColor,
++                    fontSize = 22.sp,
++                    fontWeight = FontWeight.Bold
++                )
++            )
++
++            // Message
++            BasicText(
++                text = message,
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .then(
++                        if (isLightTheme) {
++                            Modifier
++                        } else {
++                            Modifier.graphicsLayer(blendMode = BlendMode.Plus)
++                        }
++                    )
++                    .padding(horizontal = 28.dp, vertical = 0.dp),
++                style = TextStyle(
++                    color = contentColor.copy(alpha = 0.68f),
++                    fontSize = 15.sp
++                ),
++                maxLines = 5
++            )
++
++            Spacer(modifier = Modifier.height(20.dp))
++
++            // Buttons
++            Row(
++                modifier = Modifier
++                    .padding(horizontal = 24.dp)
++                    .padding(bottom = 24.dp)
++                    .fillMaxWidth(),
++                horizontalArrangement = Arrangement.spacedBy(16.dp),
++                verticalAlignment = Alignment.CenterVertically
++            ) {
++                // Cancel button (Apple visionOS / iOS .buttonStyle(.glass))
++                LiquidButton(
++                    onClick = onCancel,
++                    backdrop = null,
++                    buttonHeight = 48.dp,
++                    modifier = Modifier.weight(1f),
++                    surfaceBrush = if (isLightTheme) {
++                        Brush.verticalGradient(
++                            listOf(
++                                Color.White.copy(alpha = 0.45f),
++                                Color.White.copy(alpha = 0.20f)
++                            )
++                        )
++                    } else {
++                        Brush.verticalGradient(
++                            listOf(
++                                Color.White.copy(alpha = 0.22f),
++                                Color.White.copy(alpha = 0.08f)
++                            )
++                        )
++                    },
++                    borderBrush = if (isLightTheme) {
++                        Brush.verticalGradient(
++                            listOf(
++                                Color.White.copy(alpha = 0.95f),
++                                Color.White.copy(alpha = 0.40f)
++                            )
++                        )
++                    } else {
++                        Brush.verticalGradient(
++                            listOf(
++                                Color.White.copy(alpha = 0.55f),
++                                Color.White.copy(alpha = 0.18f)
++                            )
++                        )
++                    },
++                    borderWidth = 1.2.dp
++                ) {
++                    BasicText(
++                        text = cancelText,
++                        style = TextStyle(
++                            color = if (isLightTheme) Color(0xFF1D1D1F) else Color.White,
++                            fontSize = 16.sp,
++                            fontWeight = FontWeight.SemiBold
++                        )
++                    )
++                }
++
++                // Confirm button (Apple Prominent Action Button)
++                LiquidButton(
++                    onClick = onConfirm,
++                    backdrop = null,
++                    buttonHeight = 48.dp,
++                    modifier = Modifier.weight(1f),
++                    tint = accentColor,
++                    surfaceColor = accentColor,
++                    borderBrush = Brush.verticalGradient(
++                        listOf(
++                            Color.White.copy(alpha = 0.35f),
++                            Color.Transparent
++                        )
++                    ),
++                    borderWidth = 1.dp
++                ) {
++                    BasicText(
++                        text = confirmText,
++                        style = TextStyle(
++                            color = Color.White,
++                            fontSize = 16.sp,
++                            fontWeight = FontWeight.Bold
++                        )
++                    )
++                }
++            }
++        }
++    }
++}
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidToggle.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidToggle.kt
+new file mode 100644
+index 0000000..4e69e4f
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/components/LiquidToggle.kt
+@@ -0,0 +1,261 @@
++package expo.modules.liquidglassnative.components
++
++import androidx.compose.foundation.isSystemInDarkTheme
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.size
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableFloatStateOf
++import androidx.compose.runtime.mutableLongStateOf
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.rememberUpdatedState
++import androidx.compose.runtime.setValue
++import androidx.compose.runtime.snapshotFlow
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.draw.drawBehind
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.drawscope.scale
++import androidx.compose.ui.graphics.graphicsLayer
++import androidx.compose.ui.graphics.isSpecified
++import androidx.compose.ui.graphics.lerp
++import androidx.compose.ui.platform.LocalDensity
++import androidx.compose.ui.platform.LocalLayoutDirection
++import androidx.compose.ui.semantics.Role
++import androidx.compose.ui.semantics.role
++import androidx.compose.ui.semantics.semantics
++import androidx.compose.ui.unit.Dp
++import androidx.compose.ui.unit.LayoutDirection
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.util.fastCoerceIn
++import androidx.compose.ui.util.lerp
++import com.kyant.backdrop.Backdrop
++import com.kyant.backdrop.backdrops.layerBackdrop
++import com.kyant.backdrop.backdrops.rememberBackdrop
++import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
++import com.kyant.backdrop.backdrops.rememberLayerBackdrop
++import com.kyant.backdrop.drawBackdrop
++import com.kyant.backdrop.effects.blur
++import com.kyant.backdrop.effects.lens
++import com.kyant.backdrop.highlight.Highlight
++import com.kyant.backdrop.shadow.InnerShadow
++import com.kyant.backdrop.shadow.Shadow
++import com.kyant.capsule.ContinuousCapsule
++import expo.modules.liquidglassnative.utils.DampedDragAnimation
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.collectLatest
++import kotlinx.coroutines.launch
++import kotlin.math.abs
++
++@Composable
++fun LiquidToggle(
++    selected: () -> Boolean,
++    backdrop: Backdrop,
++    modifier: Modifier = Modifier,
++    onSelect: ((Boolean) -> Unit)? = null,
++    isDark: Boolean? = null,
++    accentColor: Color = Color.Unspecified,
++    trackOffColor: Color = Color.Unspecified,
++    trackWidth: Dp = 52.dp,
++    trackHeight: Dp = 32.dp,
++    thumbWidth: Dp = 28.dp,
++    thumbHeight: Dp = 28.dp,
++    pressedScale: Float = 1.65f,
++    disabled: Boolean = false
++) {
++    val isLightTheme = !(isDark ?: isSystemInDarkTheme())
++    val effectiveAccentColor =
++        if (accentColor.isSpecified) accentColor
++        else if (isLightTheme) Color(0xFF34C759)
++        else Color(0xFF30D158)
++    val effectiveTrackColor =
++        if (trackOffColor.isSpecified) trackOffColor
++        else if (isLightTheme) Color(0xFF787878).copy(0.2f)
++        else Color(0xFF787880).copy(0.36f)
++
++    val currentSelected by rememberUpdatedState(selected)
++    val currentOnSelect by rememberUpdatedState(onSelect)
++
++    val density = LocalDensity.current
++    val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
++    val padding = 2f.dp
++    val dragWidth = with(density) { (trackWidth - thumbWidth - padding * 2).toPx() }
++    val animationScope = rememberCoroutineScope()
++    var dragStartTime by remember { mutableLongStateOf(0L) }
++    var totalDragDistance by remember { mutableFloatStateOf(0f) }
++    var didDrag by remember { mutableStateOf(false) }
++    var fraction by remember { mutableFloatStateOf(if (selected()) 1f else 0f) }
++    var pendingRevertJob by remember { mutableStateOf<Job?>(null) }
++
++    val dampedDragAnimation = remember(animationScope, dragWidth, pressedScale) {
++        DampedDragAnimation(
++            animationScope = animationScope,
++            initialValue = fraction,
++            valueRange = 0f..1f,
++            visibilityThreshold = 0.001f,
++            initialScale = 1f,
++            pressedScale = pressedScale,
++            onDragStarted = {
++                dragStartTime = System.currentTimeMillis()
++                totalDragDistance = 0f
++                didDrag = false
++                pendingRevertJob?.cancel()
++            },
++            onDragStopped = {
++                val holdDuration = System.currentTimeMillis() - dragStartTime
++                val isTap = !didDrag && holdDuration < 250L
++
++                if (isTap) {
++                    // Tap gesture: act as a purely controlled component.
++                    // Do not optimistically flip fraction; emit event and let parent confirm (e.g., via Modal).
++                    val next = !currentSelected()
++                    if (!disabled) {
++                        currentOnSelect?.invoke(next)
++                    }
++                } else {
++                    // Drag gesture: snap based on drag threshold (> 0.5f)
++                    val targetSelected = fraction >= 0.5f
++                    if (!disabled && targetSelected != currentSelected()) {
++                        currentOnSelect?.invoke(targetSelected)
++                    }
++
++                    // If parent rejects or shows a modal without immediate update, smoothly revert back
++                    pendingRevertJob?.cancel()
++                    pendingRevertJob = animationScope.launch {
++                        delay(250L)
++                        val expected = if (currentSelected()) 1f else 0f
++                        if (fraction != expected) {
++                            fraction = expected
++                        }
++                    }
++                }
++                didDrag = false
++            },
++            onDrag = { _, dragAmount ->
++                if (disabled) return@DampedDragAnimation
++                totalDragDistance += abs(dragAmount.x)
++                if (totalDragDistance > 2f) {
++                    didDrag = true
++                }
++                if (dragWidth > 0f) {
++                    val delta = dragAmount.x / dragWidth
++                    fraction =
++                        if (isLtr) (fraction + delta).fastCoerceIn(0f, 1f)
++                        else (fraction - delta).fastCoerceIn(0f, 1f)
++                }
++            }
++        )
++    }
++
++    LaunchedEffect(dampedDragAnimation) {
++        snapshotFlow { fraction }
++            .collectLatest { fractionVal ->
++                dampedDragAnimation.updateValue(fractionVal)
++            }
++    }
++
++    LaunchedEffect(selected) {
++        snapshotFlow { currentSelected() }
++            .collectLatest { isSelected ->
++                pendingRevertJob?.cancel()
++                val target = if (isSelected) 1f else 0f
++                if (target != fraction) {
++                    fraction = target
++                }
++            }
++    }
++
++    val trackBackdrop = rememberLayerBackdrop()
++
++    Box(
++        modifier = modifier
++            .then(if (!disabled) dampedDragAnimation.modifier else Modifier),
++        contentAlignment = Alignment.CenterStart
++    ) {
++        Box(
++            Modifier
++                .layerBackdrop(trackBackdrop)
++                .clip(ContinuousCapsule)
++                .drawBehind {
++                    val f = dampedDragAnimation.value
++                    drawRect(lerp(effectiveTrackColor, effectiveAccentColor, f))
++                }
++                .size(trackWidth, trackHeight)
++        )
++
++        Box(
++            Modifier
++                .graphicsLayer {
++                    val f = dampedDragAnimation.value
++                    val paddingPx = with(density) { padding.toPx() }
++                    translationX =
++                        if (isLtr) lerp(paddingPx, paddingPx + dragWidth, f)
++                        else lerp(-paddingPx, -(paddingPx + dragWidth), f)
++                }
++                .semantics {
++                    role = Role.Switch
++                }
++                .drawBackdrop(
++                    backdrop = rememberCombinedBackdrop(
++                        backdrop,
++                        rememberBackdrop(trackBackdrop) { drawBackdrop ->
++                            val progress = dampedDragAnimation.pressProgress
++                            val scaleX = lerp(2f / 3f, 0.75f, progress)
++                            val scaleY = lerp(0f, 0.75f, progress)
++                            scale(scaleX, scaleY) {
++                                drawBackdrop()
++                            }
++                        }
++                    ),
++                    shape = { ContinuousCapsule },
++                    effects = {
++                        val progress = dampedDragAnimation.pressProgress
++                        blur(8f.dp.toPx() * (1f - progress))
++                        lens(
++                            5f.dp.toPx() * progress,
++                            10f.dp.toPx() * progress,
++                            chromaticAberration = true
++                        )
++                    },
++                    highlight = {
++                        val progress = dampedDragAnimation.pressProgress
++                        Highlight.Ambient.copy(
++                            width = Highlight.Ambient.width / 1.5f,
++                            blurRadius = Highlight.Ambient.blurRadius / 1.5f,
++                            alpha = progress
++                        )
++                    },
++                    shadow = {
++                        Shadow(
++                            radius = 4f.dp,
++                            color = Color.Black.copy(alpha = 0.05f)
++                        )
++                    },
++                    innerShadow = {
++                        val progress = dampedDragAnimation.pressProgress
++                        InnerShadow(
++                            radius = 4f.dp * progress,
++                            alpha = progress
++                        )
++                    },
++                    layerBlock = {
++                        scaleX = dampedDragAnimation.scaleX
++                        scaleY = dampedDragAnimation.scaleY
++                        val velocity = dampedDragAnimation.velocity / 50f
++                        scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.2f, 0.2f)
++                        scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.2f, 0.2f)
++                    },
++                    onDrawSurface = {
++                        val progress = dampedDragAnimation.pressProgress
++                        drawRect(Color.White.copy(alpha = 1f - progress))
++                    }
++                )
++                .size(thumbWidth, thumbHeight)
++        )
++    }
++}
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/DampedDragAnimation.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/DampedDragAnimation.kt
+index f2580cd..f725107 100644
+--- a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/DampedDragAnimation.kt
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/DampedDragAnimation.kt
+@@ -10,6 +10,9 @@ import androidx.compose.ui.input.pointer.pointerInput
+ import androidx.compose.ui.input.pointer.util.VelocityTracker
+ import androidx.compose.ui.unit.IntSize
+ import expo.modules.liquidglassnative.utils.inspectDragGestures
++import expo.modules.liquidglassnative.utils.GlassFingerVelocity
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.android.awaitFrame
+ import kotlinx.coroutines.flow.filter
+@@ -54,6 +57,59 @@ class DampedDragAnimation(
+     private val mutatorMutex = MutatorMutex()
+ 
+     private val velocityTracker = VelocityTracker()
++    private var releaseJob: Job? = null
++    private var pointerIdleJob: Job? = null
++    private var fingerVelocity: GlassFingerVelocity? = null
++    private var lastFingerValue = 0f
++
++    /** Position may travel from any tab; this travel is never sampled as finger speed. */
++    fun beginPointer(value: Float, uptimeMillis: Long) {
++        fingerVelocity = GlassFingerVelocity(value, uptimeMillis, valueRange.endInclusive - valueRange.start)
++        lastFingerValue = value
++        press()
++        settlePointerVelocity()
++        movePointerPosition(value)
++    }
++
++    fun movePointer(value: Float, uptimeMillis: Long) {
++        val tracker = fingerVelocity ?: return
++        if (value == lastFingerValue) return
++        lastFingerValue = value
++        val velocity = tracker.sample(value, uptimeMillis)
++        movePointerPosition(value)
++        pointerIdleJob?.cancel()
++        animationScope.launch {
++            velocityAnimation.animateTo(velocity, velocityAnimationSpec)
++        }
++        // MotionEvents stop when the finger stops. Do not leave drag stretch
++        // frozen on screen throughout a stationary hold.
++        pointerIdleJob = animationScope.launch {
++            delay(80L)
++            launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
++        }
++    }
++
++    fun endPointer(value: Float) {
++        fingerVelocity = null
++        movePointerPosition(value)
++        settlePointerVelocity()
++        release()
++    }
++
++    private fun movePointerPosition(value: Float) {
++        // Let Animatable retarget itself: cancelling its job first discards
++        // lastFrameTimeNanos and can restart at t=0 on every MOVE.
++        animationScope.launch {
++            valueAnimation.animateTo(value.coerceIn(valueRange), valueAnimationSpec)
++        }
++    }
++
++    private fun settlePointerVelocity() {
++        pointerIdleJob?.cancel()
++        animationScope.launch {
++            velocityAnimation.animateTo(0f, velocityAnimationSpec)
++        }
++    }
+ 
+     val value: Float get() = valueAnimation.value
+     val progress: Float get() = (value - valueRange.start) / (valueRange.endInclusive - valueRange.start)
+@@ -83,6 +139,7 @@ class DampedDragAnimation(
+     }
+ 
+     fun press() {
++        releaseJob?.cancel()
+         velocityTracker.resetTracking()
+         animationScope.launch {
+             launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
+@@ -92,10 +149,12 @@ class DampedDragAnimation(
+     }
+ 
+     fun release() {
+-        animationScope.launch {
++        if (fingerVelocity != null) return
++        releaseJob?.cancel()
++        releaseJob = animationScope.launch {
+             awaitFrame()
+             if (value != targetValue) {
+-                val threshold = (valueRange.endInclusive - valueRange.start) * 0.025f
++                val threshold = maxOf(0.001f, (valueRange.endInclusive - valueRange.start) * 0.025f)
+                 snapshotFlow { valueAnimation.value }
+                     .filter { abs(it - valueAnimation.targetValue) < threshold }
+                     .first()
+@@ -114,6 +173,7 @@ class DampedDragAnimation(
+     }
+ 
+     fun animateToValue(value: Float) {
++        if (fingerVelocity != null) return
+         animationScope.launch {
+             mutatorMutex.mutate {
+                 press()
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/DragGestureInspector.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/DragGestureInspector.kt
+index eb9eaae..b729237 100644
+--- a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/DragGestureInspector.kt
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/DragGestureInspector.kt
+@@ -50,9 +50,6 @@ private suspend inline fun AwaitPointerEventScope.drag(
+     var pointer = pointerId
+     while (true) {
+         val change = awaitDragOrUp(pointer) ?: return null
+-        if (change.isConsumed) {
+-            return null
+-        }
+         if (change.changedToUpIgnoreConsumed()) {
+             return change
+         }
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/GlassTabInput.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/GlassTabInput.kt
+new file mode 100644
+index 0000000..09dc090
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/GlassTabInput.kt
+@@ -0,0 +1,37 @@
++package expo.modules.liquidglassnative.utils
++
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.input.pointer.util.VelocityTracker
++
++/** Only pointer coordinates and MotionEvent uptime enter deformation velocity. */
++class GlassFingerVelocity(initialValue: Float, downTimeMillis: Long, range: Float) {
++    private val tracker = VelocityTracker()
++    private val span = range.coerceAtLeast(1f)
++    init { tracker.addPosition(downTimeMillis, Offset(initialValue, 0f)) }
++
++    fun sample(value: Float, uptimeMillis: Long): Float {
++        tracker.addPosition(uptimeMillis, Offset(value, 0f))
++        return (tracker.calculateVelocity().x / span).let { if (it.isFinite()) it else 0f }
++    }
++}
++
++/** A tap never enters the velocity-producing drag path. Slop is in physical pixels. */
++class GlassTabGesture(private val downX: Float, private val downY: Float, private val slop: Float) {
++    var dragging: Boolean = false
++        private set
++    private var lastX = downX
++    private var lastY = downY
++
++    fun move(x: Float, y: Float): Boolean {
++        if (x == lastX && y == lastY) return false
++        lastX = x
++        lastY = y
++        if (!dragging) {
++            val dx = x - downX
++            val dy = y - downY
++            dragging = dx * dx + dy * dy > slop * slop
++        }
++        return dragging
++    }
++}
++
+diff --git a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/InteractiveHighlight.kt b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/InteractiveHighlight.kt
+index ffe6091..9227015 100644
+--- a/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/InteractiveHighlight.kt
++++ b/node_modules/expo-liquid-glass-native/android/src/main/java/expo/modules/liquidglassnative/utils/InteractiveHighlight.kt
+@@ -96,27 +96,40 @@ half4 main(float2 coord) {
+         Modifier.pointerInput(animationScope) {
+             inspectDragGestures(
+                 onDragStart = { down ->
+-                    startPosition = down.position
+-                    animationScope.launch {
+-                        launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
+-                        launch { positionAnimation.snapTo(startPosition) }
+-                    }
++                    onDragStart(down.position)
+                 },
+                 onDragEnd = {
+-                    animationScope.launch {
+-                        launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
+-                        launch { positionAnimation.animateTo(startPosition, positionAnimationSpec) }
+-                    }
++                    onDragEnd()
+                 },
+                 onDragCancel = {
+-                    animationScope.launch {
+-                        launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
+-                        launch { positionAnimation.animateTo(startPosition, positionAnimationSpec) }
+-                    }
++                    onDragCancel()
+                 }
+             ) { change, _ ->
+-                animationScope.launch { positionAnimation.snapTo(change.position) }
++                onDrag(change.position)
+             }
+         }
++
++    fun onDragStart(position: Offset) {
++        startPosition = position
++        animationScope.launch {
++            launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
++            launch { positionAnimation.snapTo(position) }
++        }
++    }
++
++    fun onDrag(position: Offset) {
++        animationScope.launch { positionAnimation.snapTo(position) }
++    }
++
++    fun onDragEnd() {
++        animationScope.launch {
++            launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
++            launch { positionAnimation.animateTo(startPosition, positionAnimationSpec) }
++        }
++    }
++
++    fun onDragCancel() {
++        onDragEnd()
++    }
+ }
+ 
+diff --git a/node_modules/expo-liquid-glass-native/build/BottomTabsContentView.d.ts b/node_modules/expo-liquid-glass-native/build/BottomTabsContentView.d.ts
+index f9c2503..bb72123 100644
+--- a/node_modules/expo-liquid-glass-native/build/BottomTabsContentView.d.ts
++++ b/node_modules/expo-liquid-glass-native/build/BottomTabsContentView.d.ts
+@@ -5,7 +5,11 @@ export type BottomTabsContentViewProps = ViewProps & {
+     tabsCount?: number;
+     tabLabels?: string[];
+     tabIcons?: string[];
++    activeTabIcons?: string[];
++    activeTabColor?: string;
+     iconTintEnabled?: boolean;
++    isDark?: boolean;
++    liquidGlassEnabled?: boolean;
+     onTabSelected?: (event: {
+         nativeEvent: {
+             index: number;
+diff --git a/node_modules/expo-liquid-glass-native/build/BottomTabsContentView.js b/node_modules/expo-liquid-glass-native/build/BottomTabsContentView.js
+index 765a191..0a238b4 100644
+--- a/node_modules/expo-liquid-glass-native/build/BottomTabsContentView.js
++++ b/node_modules/expo-liquid-glass-native/build/BottomTabsContentView.js
+@@ -1,6 +1,6 @@
+ import * as React from 'react';
+-import { requireNativeComponent } from 'react-native';
+-const NativeBottomTabsContentView = requireNativeComponent('BottomTabsContentView');
++import { requireNativeViewManager } from 'expo-modules-core';
++const NativeBottomTabsContentView = requireNativeViewManager('ExpoLiquidGlassNative', 'BottomTabsContentView');
+ export default function BottomTabsContentView(props) {
+     return <NativeBottomTabsContentView {...props}/>;
+ }
+diff --git a/node_modules/expo-liquid-glass-native/build/LiquidButtonView.d.ts b/node_modules/expo-liquid-glass-native/build/LiquidButtonView.d.ts
+index 0ba156d..3ba7ebd 100644
+--- a/node_modules/expo-liquid-glass-native/build/LiquidButtonView.d.ts
++++ b/node_modules/expo-liquid-glass-native/build/LiquidButtonView.d.ts
+@@ -1,5 +1,23 @@
+ import * as React from 'react';
+-import type { ExpoLiquidGlassNativeViewProps } from './ExpoLiquidGlassNative.types';
+-export type LiquidButtonViewProps = ExpoLiquidGlassNativeViewProps;
++import type { ViewProps } from 'react-native';
++
++export type LiquidButtonViewProps = ViewProps & {
++    title?: string;
++    titleColor?: string;
++    fontSize?: number;
++    tint?: string;
++    surfaceColor?: string;
++    blurRadius?: number;
++    lensX?: number;
++    lensY?: number;
++    isInteractive?: boolean;
++    containerBackgroundColor?: string;
++    isDark?: boolean;
++    buttonHeight?: number;
++    buttonWidth?: number;
++    disabled?: boolean;
++    onPress?: (event: { nativeEvent: Record<string, never> }) => void;
++};
++
+ export default function LiquidButtonView(props: LiquidButtonViewProps): React.JSX.Element;
+ //# sourceMappingURL=LiquidButtonView.d.ts.map
+\ No newline at end of file
+diff --git a/node_modules/expo-liquid-glass-native/build/LiquidButtonView.js b/node_modules/expo-liquid-glass-native/build/LiquidButtonView.js
+index 99e84d6..0e22ce3 100644
+--- a/node_modules/expo-liquid-glass-native/build/LiquidButtonView.js
++++ b/node_modules/expo-liquid-glass-native/build/LiquidButtonView.js
+@@ -1,7 +1,7 @@
+ import * as React from 'react';
+-import ExpoLiquidGlassNativeView from './ExpoLiquidGlassNativeView';
+-// Backward-compatible alias. Prefer ExpoLiquidGlassNativeView for new code.
++import { requireNativeViewManager } from 'expo-modules-core';
++const NativeLiquidButtonView = requireNativeViewManager('ExpoLiquidGlassNative', 'LiquidButtonView');
+ export default function LiquidButtonView(props) {
+-    return <ExpoLiquidGlassNativeView {...props}/>;
++    return <NativeLiquidButtonView {...props}/>;
+ }
+ //# sourceMappingURL=LiquidButtonView.js.map
+\ No newline at end of file
+diff --git a/node_modules/expo-liquid-glass-native/build/LiquidConfirmationModalView.d.ts b/node_modules/expo-liquid-glass-native/build/LiquidConfirmationModalView.d.ts
+new file mode 100644
+index 0000000..f850d74
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/build/LiquidConfirmationModalView.d.ts
+@@ -0,0 +1,18 @@
++import * as React from 'react';
++import type { ViewProps } from 'react-native';
++
++export type LiquidConfirmationModalViewProps = ViewProps & {
++    visible?: boolean;
++    title?: string;
++    message?: string;
++    confirmText?: string;
++    cancelText?: string;
++    isDark?: boolean;
++    containerBackgroundColor?: string;
++    position?: 'bottom' | 'center';
++    onConfirm?: (event: { nativeEvent: Record<string, never> }) => void;
++    onCancel?: (event: { nativeEvent: Record<string, never> }) => void;
++};
++
++export default function LiquidConfirmationModalView(props: LiquidConfirmationModalViewProps): React.JSX.Element;
++//# sourceMappingURL=LiquidConfirmationModalView.d.ts.map
+diff --git a/node_modules/expo-liquid-glass-native/build/LiquidConfirmationModalView.js b/node_modules/expo-liquid-glass-native/build/LiquidConfirmationModalView.js
+new file mode 100644
+index 0000000..e9aa049
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/build/LiquidConfirmationModalView.js
+@@ -0,0 +1,7 @@
++import * as React from 'react';
++import { requireNativeViewManager } from 'expo-modules-core';
++const NativeLiquidConfirmationModalView = requireNativeViewManager('ExpoLiquidGlassNative', 'LiquidConfirmationModalView');
++export default function LiquidConfirmationModalView(props) {
++    return <NativeLiquidConfirmationModalView {...props}/>;
++}
++//# sourceMappingURL=LiquidConfirmationModalView.js.map
+diff --git a/node_modules/expo-liquid-glass-native/build/LiquidToggleView.d.ts b/node_modules/expo-liquid-glass-native/build/LiquidToggleView.d.ts
+new file mode 100644
+index 0000000..59f57b3
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/build/LiquidToggleView.d.ts
+@@ -0,0 +1,19 @@
++import * as React from 'react';
++import type { ViewProps } from 'react-native';
++
++export type LiquidToggleViewProps = ViewProps & {
++    value?: boolean;
++    trackColor?: string;
++    trackOffColor?: string;
++    containerBackgroundColor?: string;
++    isDark?: boolean;
++    trackWidth?: number;
++    trackHeight?: number;
++    thumbWidth?: number;
++    thumbHeight?: number;
++    pressedScale?: number;
++    disabled?: boolean;
++    onValueChange?: (event: { nativeEvent: { value: boolean } }) => void;
++};
++
++export default function LiquidToggleView(props: LiquidToggleViewProps): React.JSX.Element;
+diff --git a/node_modules/expo-liquid-glass-native/build/LiquidToggleView.js b/node_modules/expo-liquid-glass-native/build/LiquidToggleView.js
+new file mode 100644
+index 0000000..51a4af4
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/build/LiquidToggleView.js
+@@ -0,0 +1,7 @@
++import * as React from 'react';
++import { requireNativeViewManager } from 'expo-modules-core';
++const NativeLiquidToggleView = requireNativeViewManager('ExpoLiquidGlassNative', 'LiquidToggleView');
++export default function LiquidToggleView(props) {
++    return <NativeLiquidToggleView {...props}/>;
++}
++//# sourceMappingURL=LiquidToggleView.js.map
+diff --git a/node_modules/expo-liquid-glass-native/build/index.d.ts b/node_modules/expo-liquid-glass-native/build/index.d.ts
+index 210ca28..7c205e7 100644
+--- a/node_modules/expo-liquid-glass-native/build/index.d.ts
++++ b/node_modules/expo-liquid-glass-native/build/index.d.ts
+@@ -3,5 +3,7 @@ export { default as ExpoLiquidGlassNativeModule } from './ExpoLiquidGlassNativeM
+ export { default as ExpoLiquidGlassNativeView } from './ExpoLiquidGlassNativeView';
+ export { default as LiquidButtonView } from './LiquidButtonView';
+ export { default as BottomTabsContentView } from './BottomTabsContentView';
++export { default as LiquidToggleView } from './LiquidToggleView';
++export { default as LiquidConfirmationModalView } from './LiquidConfirmationModalView';
+ export * from './ExpoLiquidGlassNative.types';
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/node_modules/expo-liquid-glass-native/build/index.js b/node_modules/expo-liquid-glass-native/build/index.js
+index 2f0db21..28ba455 100644
+--- a/node_modules/expo-liquid-glass-native/build/index.js
++++ b/node_modules/expo-liquid-glass-native/build/index.js
+@@ -6,5 +6,7 @@ export { default as ExpoLiquidGlassNativeModule } from './ExpoLiquidGlassNativeM
+ export { default as ExpoLiquidGlassNativeView } from './ExpoLiquidGlassNativeView';
+ export { default as LiquidButtonView } from './LiquidButtonView';
+ export { default as BottomTabsContentView } from './BottomTabsContentView';
++export { default as LiquidToggleView } from './LiquidToggleView';
++export { default as LiquidConfirmationModalView } from './LiquidConfirmationModalView';
+ export * from './ExpoLiquidGlassNative.types';
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/node_modules/expo-liquid-glass-native/src/BottomTabsContentView.tsx b/node_modules/expo-liquid-glass-native/src/BottomTabsContentView.tsx
+index 6a0c81e..eb7ed38 100644
+--- a/node_modules/expo-liquid-glass-native/src/BottomTabsContentView.tsx
++++ b/node_modules/expo-liquid-glass-native/src/BottomTabsContentView.tsx
+@@ -1,16 +1,24 @@
+ import * as React from 'react';
+-import { requireNativeComponent, ViewProps } from 'react-native';
++import { requireNativeViewManager } from 'expo-modules-core';
++import { ViewProps } from 'react-native';
+ 
+ export type BottomTabsContentViewProps = ViewProps & {
+   selectedTabIndex?: number;
+   tabsCount?: number;
+   tabLabels?: string[];
+   tabIcons?: string[];
++  activeTabIcons?: string[];
++  activeTabColor?: string;
+   iconTintEnabled?: boolean;
++  isDark?: boolean;
++  liquidGlassEnabled?: boolean;
+   onTabSelected?: (event: { nativeEvent: { index: number } }) => void;
+ };
+ 
+-const NativeBottomTabsContentView = requireNativeComponent<BottomTabsContentViewProps>('BottomTabsContentView');
++const NativeBottomTabsContentView = requireNativeViewManager<BottomTabsContentViewProps>(
++  'ExpoLiquidGlassNative',
++  'BottomTabsContentView'
++);
+ 
+ export default function BottomTabsContentView(props: BottomTabsContentViewProps) {
+   return <NativeBottomTabsContentView {...props} />;
+diff --git a/node_modules/expo-liquid-glass-native/src/LiquidButtonView.tsx b/node_modules/expo-liquid-glass-native/src/LiquidButtonView.tsx
+index 1b4dbe1..5cbc9f4 100644
+--- a/node_modules/expo-liquid-glass-native/src/LiquidButtonView.tsx
++++ b/node_modules/expo-liquid-glass-native/src/LiquidButtonView.tsx
+@@ -1,11 +1,27 @@
+ import * as React from 'react';
++import { requireNativeViewManager } from 'expo-modules-core';
++import type { ViewProps } from 'react-native';
+ 
+-import ExpoLiquidGlassNativeView from './ExpoLiquidGlassNativeView';
+-import type { ExpoLiquidGlassNativeViewProps } from './ExpoLiquidGlassNative.types';
++export type LiquidButtonViewProps = ViewProps & {
++    title?: string;
++    titleColor?: string;
++    fontSize?: number;
++    tint?: string;
++    surfaceColor?: string;
++    blurRadius?: number;
++    lensX?: number;
++    lensY?: number;
++    isInteractive?: boolean;
++    containerBackgroundColor?: string;
++    isDark?: boolean;
++    buttonHeight?: number;
++    buttonWidth?: number;
++    disabled?: boolean;
++    onPress?: (event: { nativeEvent: Record<string, never> }) => void;
++};
+ 
+-export type LiquidButtonViewProps = ExpoLiquidGlassNativeViewProps;
++const NativeLiquidButtonView = requireNativeViewManager('ExpoLiquidGlassNative', 'LiquidButtonView');
+ 
+-// Backward-compatible alias. Prefer ExpoLiquidGlassNativeView for new code.
+ export default function LiquidButtonView(props: LiquidButtonViewProps) {
+-  return <ExpoLiquidGlassNativeView {...props} />;
++    return <NativeLiquidButtonView {...props} />;
+ }
+diff --git a/node_modules/expo-liquid-glass-native/src/LiquidConfirmationModalView.tsx b/node_modules/expo-liquid-glass-native/src/LiquidConfirmationModalView.tsx
+new file mode 100644
+index 0000000..a5566e2
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/src/LiquidConfirmationModalView.tsx
+@@ -0,0 +1,25 @@
++import * as React from 'react';
++import { requireNativeViewManager } from 'expo-modules-core';
++import type { ViewProps } from 'react-native';
++
++export type LiquidConfirmationModalViewProps = ViewProps & {
++    visible?: boolean;
++    title?: string;
++    message?: string;
++    confirmText?: string;
++    cancelText?: string;
++    isDark?: boolean;
++    containerBackgroundColor?: string;
++    position?: 'bottom' | 'center';
++    onConfirm?: (event: { nativeEvent: Record<string, never> }) => void;
++    onCancel?: (event: { nativeEvent: Record<string, never> }) => void;
++};
++
++const NativeLiquidConfirmationModalView = requireNativeViewManager(
++    'ExpoLiquidGlassNative',
++    'LiquidConfirmationModalView'
++);
++
++export default function LiquidConfirmationModalView(props: LiquidConfirmationModalViewProps) {
++    return <NativeLiquidConfirmationModalView {...props} />;
++}
+diff --git a/node_modules/expo-liquid-glass-native/src/LiquidToggleView.tsx b/node_modules/expo-liquid-glass-native/src/LiquidToggleView.tsx
+new file mode 100644
+index 0000000..f414c3f
+--- /dev/null
++++ b/node_modules/expo-liquid-glass-native/src/LiquidToggleView.tsx
+@@ -0,0 +1,24 @@
++import * as React from 'react';
++import { requireNativeViewManager } from 'expo-modules-core';
++import type { ViewProps } from 'react-native';
++
++export type LiquidToggleViewProps = ViewProps & {
++    value?: boolean;
++    trackColor?: string;
++    trackOffColor?: string;
++    containerBackgroundColor?: string;
++    isDark?: boolean;
++    trackWidth?: number;
++    trackHeight?: number;
++    thumbWidth?: number;
++    thumbHeight?: number;
++    pressedScale?: number;
++    disabled?: boolean;
++    onValueChange?: (event: { nativeEvent: { value: boolean } }) => void;
++};
++
++const NativeLiquidToggleView = requireNativeViewManager('ExpoLiquidGlassNative', 'LiquidToggleView');
++
++export default function LiquidToggleView(props: LiquidToggleViewProps) {
++    return <NativeLiquidToggleView {...props} />;
++}
+diff --git a/node_modules/expo-liquid-glass-native/src/index.ts b/node_modules/expo-liquid-glass-native/src/index.ts
+index 62a9aca..366224f 100644
+--- a/node_modules/expo-liquid-glass-native/src/index.ts
++++ b/node_modules/expo-liquid-glass-native/src/index.ts
+@@ -7,4 +7,6 @@ export { default as ExpoLiquidGlassNativeModule } from './ExpoLiquidGlassNativeM
+ export { default as ExpoLiquidGlassNativeView } from './ExpoLiquidGlassNativeView';
+ export { default as LiquidButtonView } from './LiquidButtonView';
+ export { default as BottomTabsContentView } from './BottomTabsContentView';
++export { default as LiquidToggleView } from './LiquidToggleView';
++export { default as LiquidConfirmationModalView } from './LiquidConfirmationModalView';
+ export * from  './ExpoLiquidGlassNative.types';
+diff --git a/node_modules/expo-liquid-glass-native/tsconfig.json b/node_modules/expo-liquid-glass-native/tsconfig.json
+index cbe9e19..a23d26c 100644
+--- a/node_modules/expo-liquid-glass-native/tsconfig.json
++++ b/node_modules/expo-liquid-glass-native/tsconfig.json
+@@ -1,8 +1,10 @@
+-// @generated by expo-module-scripts
+ {
+-  "extends": "expo-module-scripts/tsconfig.base",
+   "compilerOptions": {
+-    "outDir": "./build"
++    "outDir": "./build",
++    "target": "ESNext",
++    "module": "ESNext",
++    "jsx": "react-native",
++    "skipLibCheck": true
+   },
+   "include": ["./src"],
+   "exclude": ["**/__mocks__/*", "**/__tests__/*", "**/__rsc_tests__/*"]

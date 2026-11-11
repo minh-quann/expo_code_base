@@ -1,0 +1,23 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.minhquan.expobase.camerastream'
+version = '0.1.0'
+
+android {
+  namespace "com.minhquan.expobase.camerastream"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+}
+
+dependencies {
+  implementation 'io.github.webrtc-sdk:android:125.6422.06.1'
+  implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}

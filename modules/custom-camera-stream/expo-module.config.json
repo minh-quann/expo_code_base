@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomCameraStreamModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.camerastream.CustomCameraStreamModule"]
+    }
+}

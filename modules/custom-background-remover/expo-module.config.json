@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomBackgroundRemoverModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.custombackgroundremover.CustomBackgroundRemoverModule"]
+    }
+}

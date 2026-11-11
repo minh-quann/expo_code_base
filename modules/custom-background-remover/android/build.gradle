@@ -1,0 +1,25 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.minhquan.expobase.custombackgroundremover'
+version = '1.0.0'
+
+android {
+  namespace "com.minhquan.expobase.custombackgroundremover"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+}
+
+dependencies {
+  // Google ML Kit Subject Segmentation API (Offline on-device subject segmentation)
+  implementation 'com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1'
+  implementation 'com.google.android.gms:play-services-tasks:18.2.0'
+  implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.0'
+}

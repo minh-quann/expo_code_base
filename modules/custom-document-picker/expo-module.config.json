@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomDocumentPickerModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customdocumentpicker.CustomDocumentPickerModule"]
+    }
+}

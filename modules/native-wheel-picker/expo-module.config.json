@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["NativeWheelPickerModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.wheelpicker.NativeWheelPickerModule"]
+    }
+}

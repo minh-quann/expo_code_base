@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomDeviceInfoModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customdeviceinfo.CustomDeviceInfoModule"]
+    }
+}

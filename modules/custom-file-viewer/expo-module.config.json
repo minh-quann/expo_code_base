@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomFileViewerModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customfileviewer.CustomFileViewerModule"]
+    }
+}

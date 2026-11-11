@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomCryptoModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customcrypto.CustomCryptoModule"]
+    }
+}

@@ -1,0 +1,5 @@
+{
+    "name": "custom-sound-player",
+    "version": "1.0.0",
+    "main": "src/index.ts"
+}

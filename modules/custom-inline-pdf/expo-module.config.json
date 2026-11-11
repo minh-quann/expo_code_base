@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomInlinePdfModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.custominlinepdf.CustomInlinePdfModule"]
+    }
+}

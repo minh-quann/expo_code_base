@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomSseClientModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customsseclient.CustomSseClientModule"]
+    }
+}

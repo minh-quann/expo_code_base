@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomSoundPlayerModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customsoundplayer.CustomSoundPlayerModule"]
+    }
+}

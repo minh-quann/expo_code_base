@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomPcmPlayerModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.custompcmplayer.CustomPcmPlayerModule"]
+    }
+}

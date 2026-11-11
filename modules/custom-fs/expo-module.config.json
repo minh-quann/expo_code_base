@@ -1,0 +1,9 @@
+{
+    "platforms": ["android", "apple"],
+    "apple": {
+        "modules": ["CustomFSModule"]
+    },
+    "android": {
+        "modules": ["com.minhquan.expobase.customfs.CustomFSModule"]
+    }
+}
